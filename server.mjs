@@ -29,6 +29,7 @@ import {
   listLiveModels,
   readAccountRateLimits,
 } from "./lib/aeon-client.mjs"
+import { executeOrbitRequest, getOrbitStats, requestNeedsLegacy, resolveOrbitMode } from "./lib/orbit-client.mjs"
 import {
   buildModelsListResponse,
   classifyProtocolError,
@@ -199,6 +200,8 @@ export function createDotGateway({
   statePath,
   fetchImpl = fetch,
   sessionManager = new AeonChildSessionManager(),
+  orbitMode,
+  orbitClient,
 } = {}) {
   const store = new StateStore(statePath, port)
   const uiToken = crypto.randomBytes(16).toString("hex")
@@ -738,6 +741,12 @@ export function createDotGateway({
         })
       }
 
+      // Behind the caller-key gate: Orbit call stats only, never Codex 5h/7d quota.
+      const orbitOn = resolveOrbitMode(typeof orbitMode === "boolean" ? orbitMode : store.get().orbitMode)
+      if (method === "GET" && pathname === "/v1/dot/usage") {
+        return sendJSON(res, 200, { transport: orbitOn ? "orbit" : "aeon_child", orbit: getOrbitStats() }, req)
+      }
+
       if (method === "GET" && (pathname === "/v1/models" || pathname === "/models")) {
         const live = await listLiveModels(cred, { fetchImpl, signal: reqCtl.signal }).catch(() => [])
         if (live.length) store.syncModels(live)
@@ -838,6 +847,15 @@ export function createDotGateway({
         if (pathname.endsWith("/responses")) parsed = parseResponsesRequest(body, defaults)
         else if (pathname.endsWith("/messages")) parsed = parseAnthropicRequest(body, defaults)
         else parsed = parseChatRequest(body, defaults)
+
+        const proto = pathname.endsWith("/responses") ? "responses" : pathname.endsWith("/messages") ? "anthropic" : "chat"
+        if (orbitOn && !requestNeedsLegacy(proto, body)) {
+          const orbitRes = await executeOrbitRequest({
+            protocol: proto, body, cred, client: orbitClient, signal: reqCtl.signal,
+          })
+          await pipeWebResponse(orbitRes, res, req)
+          return
+        }
 
         const webRes = await executeProtocolRequest(parsed, cred, {
           warmPool: s.warmThreadPool !== false,

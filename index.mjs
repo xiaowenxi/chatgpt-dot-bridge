@@ -28,6 +28,7 @@ import {
   listLiveModels,
   readAccountRateLimits,
 } from "./lib/aeon-client.mjs"
+import { executeOrbitRequest, requestNeedsLegacy, resolveOrbitMode } from "./lib/orbit-client.mjs"
 import {
   buildModelsListResponse,
   buildProtocolErrorResponse,
@@ -293,6 +294,14 @@ function getBoolOption(magpie, key, fallback) {
   return fallback
 }
 
+function getOrbitMode(magpie) {
+  let value
+  try {
+    value = magpie?.option?.(PROVIDER_ID, "orbit_mode")
+  } catch {}
+  return resolveOrbitMode(value)
+}
+
 async function importLocalCodexSignIn({ signal } = {}) {
   return {
     url: "",
@@ -478,6 +487,19 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
             zh: "后台保持干净的未用 aeon_child 预热线程，显著降低首字延迟且零会话串扰。",
           },
         },
+        {
+          key: "orbit_mode",
+          placement: "top",
+          default: true,
+          label: "Orbit/Dot transport (does not use Codex 5h/7d quota)",
+          labels: {
+            zh: "走 Orbit/Dot 独立通道（不占 Codex 5h/7d 额度）",
+          },
+          description: "Uses an unofficial endpoint for text-only chat. Requests with tools, images, or files fall back to aeon_child and consume Codex quota.",
+          descriptions: {
+            zh: "纯文本对话使用非官方接口。含工具、图片或文件的请求会回退到 aeon_child，消耗 Codex 额度。",
+          },
+        },
       ],
       methods: [
         {
@@ -554,6 +576,14 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
         const cred = await resolveUpstreamCredential(stored, { signal })
         if (!cred) return { error: "not signed in", signIn: "kept" }
         await persistRefreshedAuth(stored, cred)
+        if (getOrbitMode(magpie)) {
+          return {
+            plan: formatPlanName(cred.plan),
+            user: cred.email || cred.accountId || "",
+            windows: [],
+            signIn: "renewed",
+          }
+        }
         try {
           const rl = await readAccountRateLimits(cred, { signal })
           if (!rl) return { user: cred.email || cred.accountId, plan: formatPlanName(cred.plan), windows: [], signIn: "kept" }
@@ -768,6 +798,22 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
               parsed = parseChatRequest(body, defaults)
             }
 
+            const protocol = isResponses ? "responses" : isMessages ? "anthropic" : "chat"
+            if (getOrbitMode(magpie) && !requestNeedsLegacy(protocol, body)) {
+              try {
+                return await executeOrbitRequest({
+                  protocol, body, cred: liveCred, signal,
+                  onComplete({ model }) {
+                    // Orbit does not report token usage.
+                  },
+                })
+              } catch (err) {
+                if (signal?.aborted) throw err
+                return buildProtocolErrorResponse(protocol, err)
+              }
+            }
+
+            // The legacy aeon_child path consumes Codex quota.
             const runWithCred = (activeCred) =>
               executeProtocolRequest(parsed, activeCred, {
                 warmPool,

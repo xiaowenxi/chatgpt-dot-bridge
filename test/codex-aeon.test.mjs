@@ -11,6 +11,9 @@ import { buildModelsListResponse, parseResponsesRequest, parseChatRequest, parse
 import { createDotGateway, startServer } from "../server.mjs"
 import { CodexAeonPlugin } from "../index.mjs"
 
+// These tests cover the legacy aeon_child transport; Orbit has its own test files.
+process.env.CHATGPT_DOT_ORBIT_MODE = "0"
+
 function makeFakeJwt(payload) {
   const hdr = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url")
   const body = Buffer.from(JSON.stringify(payload)).toString("base64url")
@@ -977,7 +980,7 @@ test("CodexAeonPlugin exposes valid Magpie/OpenCode provider hooks", async () =>
   assert.equal(hooks.auth.provider, "codex-aeon")
   assert.equal(hooks.auth.rotating, true)
   assert.ok(Array.isArray(hooks.auth.methods) && hooks.auth.methods.length === 2)
-  assert.ok(Array.isArray(hooks.auth.options) && hooks.auth.options.length === 7)
+  assert.ok(Array.isArray(hooks.auth.options) && hooks.auth.options.length === 8)
   assert.ok(hooks.auth.options.some((o) => o.key === "ultrafast_mode"))
   assert.ok(hooks.auth.options.some((o) => o.key === "fast_mode"))
 

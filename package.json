@@ -1,6 +1,6 @@
 {
   "name": "chatgpt-dot-bridge",
-  "version": "0.2.12",
+  "version": "0.3.0",
   "description": "Unofficial Magpie plugin for ChatGPT Dot using your ChatGPT (Codex) login, with a local OpenAI/Anthropic gateway and test console.",
   "type": "module",
   "main": "./opencode.mjs",
@@ -22,7 +22,7 @@
   ],
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test test/codex-aeon.test.mjs"
+    "test": "node --test --test-timeout=60000 test/codex-aeon.test.mjs test/orbit-client.test.mjs test/orbit-integration.test.mjs test/orbit-turn-id.test.mjs"
   },
   "engines": {
     "node": ">=22",
@@ -100,5 +100,8 @@
   "homepage": "https://github.com/DaBinBinah/chatgpt-dot-bridge#readme",
   "bugs": {
     "url": "https://github.com/DaBinBinah/chatgpt-dot-bridge/issues"
+  },
+  "dependencies": {
+    "ws": "^8.23.2"
   }
 }
