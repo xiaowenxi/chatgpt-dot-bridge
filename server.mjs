@@ -29,7 +29,7 @@ import {
   listLiveModels,
   readAccountRateLimits,
 } from "./lib/aeon-client.mjs"
-import { executeOrbitRequest, getOrbitStats, requestNeedsLegacy, resolveOrbitMode } from "./lib/orbit-client.mjs"
+import { executeOrbitRequest, getOrbitStats, requestNeedsLegacy, resolveOrbitEffort, resolveOrbitMode } from "./lib/orbit-client.mjs"
 import {
   buildModelsListResponse,
   classifyProtocolError,
@@ -201,6 +201,7 @@ export function createDotGateway({
   fetchImpl = fetch,
   sessionManager = new AeonChildSessionManager(),
   orbitMode,
+  orbitEffort,
   orbitClient,
 } = {}) {
   const store = new StateStore(statePath, port)
@@ -852,6 +853,7 @@ export function createDotGateway({
         if (orbitOn && !requestNeedsLegacy(proto, body)) {
           const orbitRes = await executeOrbitRequest({
             protocol: proto, body, cred, client: orbitClient, signal: reqCtl.signal,
+            effort: resolveOrbitEffort(orbitEffort ?? store.get().orbitEffort),
           })
           await pipeWebResponse(orbitRes, res, req)
           return

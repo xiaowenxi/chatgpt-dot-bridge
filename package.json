@@ -22,7 +22,7 @@
   ],
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test --test-timeout=60000 test/codex-aeon.test.mjs test/orbit-client.test.mjs test/orbit-integration.test.mjs test/orbit-turn-id.test.mjs"
+    "test": "node --test --test-timeout=60000 test/codex-aeon.test.mjs test/orbit-client.test.mjs test/orbit-integration.test.mjs test/orbit-turn-id.test.mjs test/orbit-effort.test.mjs"
   },
   "engines": {
     "node": ">=22",

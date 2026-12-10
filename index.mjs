@@ -28,7 +28,7 @@ import {
   listLiveModels,
   readAccountRateLimits,
 } from "./lib/aeon-client.mjs"
-import { executeOrbitRequest, requestNeedsLegacy, resolveOrbitMode } from "./lib/orbit-client.mjs"
+import { executeOrbitRequest, requestNeedsLegacy, resolveOrbitEffort, resolveOrbitMode } from "./lib/orbit-client.mjs"
 import {
   buildModelsListResponse,
   buildProtocolErrorResponse,
@@ -300,6 +300,14 @@ function getOrbitMode(magpie) {
     value = magpie?.option?.(PROVIDER_ID, "orbit_mode")
   } catch {}
   return resolveOrbitMode(value)
+}
+
+function getOrbitEffort(magpie) {
+  let value
+  try {
+    value = magpie?.option?.(PROVIDER_ID, "orbit_effort")
+  } catch {}
+  return resolveOrbitEffort(value)
 }
 
 async function importLocalCodexSignIn({ signal } = {}) {
@@ -803,6 +811,7 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
               try {
                 return await executeOrbitRequest({
                   protocol, body, cred: liveCred, signal,
+                  effort: getOrbitEffort(magpie),
                   onComplete({ model }) {
                     // Orbit does not report token usage.
                   },
