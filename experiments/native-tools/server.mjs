@@ -482,6 +482,8 @@ export class OrbitSession {
     this.threadId = null;
     this.turnId = null;
     this.pendingCalls = new Map();
+    this.answeredCalls = new Map();
+    this.waitSeq = 0;
     this.boundary = null;
     this.boundaryDone = false;
     this.textBuffer = "";
@@ -543,6 +545,7 @@ export class OrbitSession {
   }
 
   resetTurnWait() {
+    this.waitSeq += 1;
     this.boundaryDone = false;
     this.boundary = Promise.withResolvers();
     this.textBuffer = "";
@@ -558,6 +561,11 @@ export class OrbitSession {
       return;
     }
     if (!msg || typeof msg !== "object") return;
+    if (process.env.NATIVE_TOOLS_RAW_EVENTS) {
+      try {
+        appendFileSync(process.env.NATIVE_TOOLS_RAW_EVENTS, `${new Date().toISOString()} ${this.requestId} ${clip(String(raw), 4000)}\n`);
+      } catch {}
+    }
     if (msg.id != null && msg.method == null && this.pendingRpc.has(msg.id)) {
       const pending = this.pendingRpc.get(msg.id);
       this.pendingRpc.delete(msg.id);
@@ -630,6 +638,8 @@ export class OrbitSession {
         arguments: targetArgs,
         argumentsJson: targetArgsJson,
         meta: toolMeta,
+        answered: false,
+        answerSeq: null,
       };
       this.pendingCalls.set(call.callId, call);
       statesByCall.set(call.callId, { session: this, call });
@@ -723,34 +733,87 @@ export class OrbitSession {
   }
 
   async continueWithOutputs(outputs) {
-    this.resetTurnWait();
-    const responded = [];
+    const fresh = [];
+    const duplicates = [];
+    const seenFresh = new Set();
     for (const output of outputs) {
       const entry = statesByCall.get(output.callId);
-      if (!entry || entry.session !== this) continue;
-      const call = entry.call;
+      const call = (entry?.session === this ? entry.call : null)
+        ?? this.pendingCalls.get(output.callId)
+        ?? this.answeredCalls.get(output.callId);
+      if (!call) continue;
+      if (call.answered || seenFresh.has(call.callId)) {
+        duplicates.push(call);
+      } else {
+        seenFresh.add(call.callId);
+        fresh.push({ output, call });
+      }
+    }
+    if (fresh.length === 0) {
+      if (duplicates.length > 0) {
+        const stale = duplicates.filter(call => call.answerSeq !== this.waitSeq);
+        if (stale.length > 0) {
+          log("tool_outputs_duplicate_stale", {
+            requestId: this.requestId,
+            callIds: [...new Set(stale.map(call => call.callId))],
+          });
+          throw new Error(`tool output already submitted and session has moved on: ${stale.map(call => call.callId).join(",")}`);
+        }
+        log("tool_outputs_duplicate", {
+          requestId: this.requestId,
+          callIds: [...new Set(duplicates.map(call => call.callId))],
+        });
+        if (!this.boundary) {
+          this.boundary = Promise.withResolvers();
+          this.boundaryDone = true;
+          this.boundary.resolve();
+        }
+        return;
+      }
+      throw new Error("no matching pending tool call");
+    }
+    for (const { output, call } of fresh) {
       if (!call.rpcId) throw new Error(`tool call has no RPC id: ${output.callId}`);
       if (this.ws?.readyState !== WebSocket.OPEN) throw new Error("Orbit socket is not open");
+    }
+    this.resetTurnWait();
+    const responded = [];
+    for (const { output, call } of fresh) {
       this.ws.send(JSON.stringify({ id: call.rpcId, result: orbitToolResult(output.output) }));
+      call.answered = true;
+      call.answerSeq = this.waitSeq;
+      this.answeredCalls.set(call.callId, call);
       this.pendingCalls.delete(call.callId);
       responded.push({ callId: call.callId, name: call.name });
     }
     log("tool_outputs_forwarded", { requestId: this.requestId, outputs: responded });
-    if (responded.length === 0) throw new Error("no matching pending tool call");
   }
 
   async waitForBoundary() {
-    await Promise.race([
-      this.boundary.promise,
-      new Promise((_, reject) => setTimeout(() => reject(new Error("Orbit response timed out")), 240000)),
-    ]);
+    if (!this.boundary) {
+      this.boundary = Promise.withResolvers();
+      this.boundaryDone = true;
+      this.boundary.resolve();
+    }
+    let timer;
+    try {
+      await Promise.race([
+        this.boundary.promise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Orbit response timed out")), 240000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
     if (!this.turnDone && this.pendingCalls.size > 0 && collectMs > 0) {
       await new Promise(resolveWait => setTimeout(resolveWait, collectMs));
     }
     if (this.turnError) throw this.turnError;
+    const calls = [...this.pendingCalls.values()];
     return {
       text: this.textBuffer,
-      calls: [...this.pendingCalls.values()],
+      calls,
       done: this.turnDone,
     };
   }
@@ -948,6 +1011,9 @@ function createSidecarServer() {
         })),
         done: boundary.done,
       });
+      if (boundary.done && boundary.calls.length === 0 && !boundary.text) {
+        log("empty_final_answer", { requestId, mode, threadId: session.threadId, turnId: session.turnId });
+      }
       const payload = { responseId, text: boundary.text, calls: boundary.calls, model: session.model };
       if (body.stream === true) sendSseResponse(res, payload);
       else sendJsonResponse(res, payload);
