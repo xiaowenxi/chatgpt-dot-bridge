@@ -543,3 +543,33 @@ test("End-to-end isolated simulation: background command launches=1, per-call fo
   assert.equal(forwardCountByCallId.get("poll_1"), 1);
   assert.equal(postExitPollCount, 0);
 });
+
+test("Requirement 1 (same-turnId steer): follow-up reusing the same Orbit turnId un-retires it and delivers new tool calls", async t => {
+  const { httpPort } = await startIsolatedPair(t, ({ kind, msg, send, state }) => {
+    if (kind === "turn") {
+      // Orbit steers by returning the SAME turnId "turn_shared" on follow-up
+      send({ id: msg.id, result: { turn: { id: "turn_shared" } } });
+      if (state.turnAddCount === 1) {
+        send({ id: 601, method: "item/tool/call", params: { turnId: "turn_shared", callId: "call_1", tool: "local__exec_command", arguments: { cmd: "a" } } });
+      } else if (state.turnAddCount === 2) {
+        send({ method: "item/completed", params: { turnId: "turn_shared", item: { type: "agentMessage", text: "steered_ok" } } });
+        send({ method: "turn/completed", params: { turn: { id: "turn_shared" } } });
+      }
+    }
+  });
+
+  const r1 = await postJson(httpPort, {
+    model: "gpt-6.3-astra",
+    tools: BASE_TOOLS,
+    input: [{ role: "user", content: "first" }],
+  });
+  assert.equal(r1.status, 200);
+
+  const r2 = await postJson(httpPort, {
+    model: "gpt-6.3-astra",
+    previous_response_id: r1.json.id,
+    input: [{ role: "user", content: "steer now" }],
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(r2.json.output_text, "steered_ok");
+});
