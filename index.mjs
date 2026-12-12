@@ -29,7 +29,7 @@ import {
   readAccountRateLimits,
 } from "./lib/aeon-client.mjs"
 import { executeOrbitRequest, resolveOrbitEffort, resolveOrbitMode } from "./lib/orbit-client.mjs"
-import { resolveOrbitToolsRoot } from "./lib/orbit-tools-bridge.mjs"
+import { defaultOrbitWorkspaceRoot, resolveOrbitToolsRoot } from "./lib/orbit-tools-bridge.mjs"
 import {
   executeOrbitNativeResponse,
   orbitRoute,
@@ -528,6 +528,20 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
             zh: "Orbit 模式开启且请求无法走 Orbit 纯文本或原生工具桥时，回退旧通道 aeon_child（消耗 Codex 5h/7d 额度），而不是返回 400。",
           },
         },
+        {
+          key: "orbit_default_workspace",
+          placement: "top",
+          default: true,
+          label: "Use a default workspace when the request has no cwd",
+          labels: {
+            zh: "请求没有工作目录时使用插件默认目录",
+            en: "Use a default workspace when the request has no cwd",
+          },
+          description: "When Chat/Anthropic clients omit <cwd>, the native tool bridge uses a dedicated empty plugin directory as the Orbit workspace. Tools still run on the client, and this directory is not a security sandbox. Disable to keep returning 400.",
+          descriptions: {
+            zh: "Chat/Anthropic 客户端不带 <cwd> 时，原生工具桥用插件专用空目录作为 Orbit 工作区；工具仍由客户端执行，此目录不是安全沙箱；关闭则保持原 400。",
+          },
+        },
       ],
       methods: [
         {
@@ -831,7 +845,17 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
               const route = orbitRoute(protocol, body, getBoolOption(magpie, "orbit_legacy_fallback", false))
               if (route.native) {
                 try {
-                  const root = resolveOrbitToolsRoot(body, process.env.CHATGPT_DOT_ORBIT_ROOT)
+                  let defaultRoot
+                  if (!process.env.CHATGPT_DOT_ORBIT_ROOT && getBoolOption(magpie, "orbit_default_workspace", true)) {
+                    try {
+                      defaultRoot = defaultOrbitWorkspaceRoot()
+                    } catch {}
+                  }
+                  const configured = process.env.CHATGPT_DOT_ORBIT_ROOT || defaultRoot
+                  const root = resolveOrbitToolsRoot(body, configured)
+                  if (defaultRoot && root === defaultRoot) {
+                    console.log(`[orbit-native] root_source=default root=${root}`)
+                  }
                   return await executeOrbitNativeResponse({
                     body,
                     root,

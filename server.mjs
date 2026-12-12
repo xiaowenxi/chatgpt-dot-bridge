@@ -36,7 +36,7 @@ import {
   readAccountRateLimits,
 } from "./lib/aeon-client.mjs"
 import { executeOrbitRequest, getOrbitStats, resolveOrbitEffort, resolveOrbitMode } from "./lib/orbit-client.mjs"
-import { resolveOrbitToolsRoot } from "./lib/orbit-tools-bridge.mjs"
+import { defaultOrbitWorkspaceRoot, resolveOrbitToolsRoot } from "./lib/orbit-tools-bridge.mjs"
 import {
   executeOrbitNativeResponse,
   orbitRoute,
@@ -872,7 +872,13 @@ export function createDotGateway({
           const fallback = typeof orbitLegacyFallback === "boolean" ? orbitLegacyFallback : Boolean(s.orbitLegacyFallback)
           const route = orbitRoute(proto, body, fallback)
           if (route.native) {
-            const root = resolveOrbitToolsRoot(body, orbitToolsRoot)
+            let configuredRoot = orbitToolsRoot
+            if (!configuredRoot) {
+              try {
+                configuredRoot = defaultOrbitWorkspaceRoot()
+              } catch {}
+            }
+            const root = resolveOrbitToolsRoot(body, configuredRoot)
             const orbitRes = await executeOrbitNativeResponse({
               body,
               root,

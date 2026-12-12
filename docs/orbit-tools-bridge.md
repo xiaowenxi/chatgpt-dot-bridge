@@ -24,6 +24,8 @@
 优先从请求的 `<cwd>`、`cwd`、`working_directory`、`client_metadata.cwd` 读取；也可用
 `CHATGPT_DOT_ORBIT_ROOT` 指定显式根目录。找不到有效目录时返回 400，不默认使用用户主目录或 `/`。
 
+若请求未提供工作目录且未配置 `CHATGPT_DOT_ORBIT_ROOT`，默认会兜底使用插件专用空目录作为 Orbit 工作区（macOS 为 `~/Library/Application Support/chatgpt-dot-bridge/orbit-workspace`，其他平台为 `~/.local/share/chatgpt-dot-bridge/orbit-workspace`，权限 `0700`，可通过 `CHATGPT_DOT_ORBIT_DEFAULT_ROOT` 覆盖）。工具仍由客户端执行，该目录并非安全沙箱；可在插件选项中关闭 `orbit_default_workspace`（默认开启）以恢复无目录时返回 400，直连网关默认启用该兜底。
+
 ## 已验证
 
 2026-12-12 通过真实 `codex exec` 从 `http://127.0.0.1:3425/backend-api/codex`
