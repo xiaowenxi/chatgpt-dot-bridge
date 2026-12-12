@@ -28,11 +28,11 @@ import {
   listLiveModels,
   readAccountRateLimits,
 } from "./lib/aeon-client.mjs"
-import { executeOrbitRequest, requestNeedsLegacy, resolveOrbitEffort, resolveOrbitMode } from "./lib/orbit-client.mjs"
+import { executeOrbitRequest, resolveOrbitEffort, resolveOrbitMode } from "./lib/orbit-client.mjs"
 import { resolveOrbitToolsRoot } from "./lib/orbit-tools-bridge.mjs"
 import {
   executeOrbitNativeResponse,
-  orbitNativeRequestInfo,
+  orbitRoute,
 } from "./lib/orbit-native-sidecar.mjs"
 import {
   buildModelsListResponse,
@@ -514,6 +514,20 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
             zh: "纯文本对话使用非官方接口。含工具、图片或文件的请求会回退到 aeon_child，消耗 Codex 额度。",
           },
         },
+        {
+          key: "orbit_legacy_fallback",
+          placement: "top",
+          default: false,
+          label: "Fall back to legacy aeon_child when Orbit cannot serve (uses Codex quota)",
+          labels: {
+            zh: "Orbit 不支持时回退旧通道（消耗 Codex 额度）",
+            en: "Fall back to legacy aeon_child when Orbit cannot serve (uses Codex quota)",
+          },
+          description: "When Orbit mode is on and a request cannot use Orbit text or the native tool bridge, fall back to legacy aeon_child (consumes Codex 5h/7d quota) instead of returning 400.",
+          descriptions: {
+            zh: "Orbit 模式开启且请求无法走 Orbit 纯文本或原生工具桥时，回退旧通道 aeon_child（消耗 Codex 5h/7d 额度），而不是返回 400。",
+          },
+        },
       ],
       methods: [
         {
@@ -813,32 +827,37 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
             }
 
             const protocol = isResponses ? "responses" : isMessages ? "anthropic" : "chat"
-            const nativeInfo = isResponses ? orbitNativeRequestInfo(body) : { enabled: false }
-            if (isResponses && getOrbitMode(magpie) && nativeInfo.enabled) {
-              try {
-                const root = resolveOrbitToolsRoot(body, process.env.CHATGPT_DOT_ORBIT_ROOT)
-                return await executeOrbitNativeResponse({
-                  body,
-                  root,
-                  signal,
-                })
-              } catch (err) {
-                if (signal?.aborted) throw err
-                return buildProtocolErrorResponse(protocol, err)
+            if (getOrbitMode(magpie)) {
+              const route = orbitRoute(protocol, body, getBoolOption(magpie, "orbit_legacy_fallback", false))
+              if (route.native) {
+                try {
+                  const root = resolveOrbitToolsRoot(body, process.env.CHATGPT_DOT_ORBIT_ROOT)
+                  return await executeOrbitNativeResponse({
+                    body,
+                    root,
+                    signal,
+                  })
+                } catch (err) {
+                  if (signal?.aborted) throw err
+                  return buildProtocolErrorResponse(protocol, err)
+                }
               }
-            }
-            if (getOrbitMode(magpie) && !requestNeedsLegacy(protocol, body)) {
-              try {
-                return await executeOrbitRequest({
-                  protocol, body, cred: liveCred, signal,
-                  effort: getOrbitEffort(magpie),
-                  onComplete({ model }) {
-                    // Orbit does not report token usage.
-                  },
-                })
-              } catch (err) {
-                if (signal?.aborted) throw err
-                return buildProtocolErrorResponse(protocol, err)
+              if (route.text) {
+                try {
+                  return await executeOrbitRequest({
+                    protocol, body, cred: liveCred, signal,
+                    effort: getOrbitEffort(magpie),
+                    onComplete({ model }) {
+                      // Orbit does not report token usage.
+                    },
+                  })
+                } catch (err) {
+                  if (signal?.aborted) throw err
+                  return buildProtocolErrorResponse(protocol, err)
+                }
+              }
+              if (route.blocked) {
+                return Response.json(route.blocked, { status: 400 })
               }
             }
 

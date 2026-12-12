@@ -26,7 +26,7 @@ test("recognizes gpt-6.3 tools and images", () => {
 
 test("leaves other models and plain text on the existing path", () => {
   assert.equal(orbitNativeRequestInfo({
-    model: "gpt-6.2-astra",
+    model: "gpt-5.4",
     tools: [{ type: "function", name: "local__exec_command" }],
   }).enabled, false)
 

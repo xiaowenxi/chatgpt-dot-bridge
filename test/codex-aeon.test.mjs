@@ -980,14 +980,16 @@ test("CodexAeonPlugin exposes valid Magpie/OpenCode provider hooks", async () =>
   assert.equal(hooks.auth.provider, "codex-aeon")
   assert.equal(hooks.auth.rotating, true)
   assert.ok(Array.isArray(hooks.auth.methods) && hooks.auth.methods.length === 2)
-  assert.ok(Array.isArray(hooks.auth.options) && hooks.auth.options.length === 8)
+  assert.ok(Array.isArray(hooks.auth.options) && hooks.auth.options.length === 9)
+  assert.ok(hooks.auth.options.some((o) => o.key === "orbit_legacy_fallback"))
   assert.ok(hooks.auth.options.some((o) => o.key === "ultrafast_mode"))
   assert.ok(hooks.auth.options.some((o) => o.key === "fast_mode"))
 
   const cfg = {}
   await hooks.config(cfg)
   assert.equal(cfg.provider["codex-aeon"].npm, "@ai-sdk/openai")
-  assert.equal(Object.keys(cfg.provider["codex-aeon"].models).length, 9)
+  assert.equal(Object.keys(cfg.provider["codex-aeon"].models).length, 10)
+  assert.ok(cfg.provider["codex-aeon"].models["gpt-6.3-astra"])
   assert.equal(cfg.provider["codex-aeon"].models["gpt-6.2-astra"].name, "ChatGPT Dot · GPT-6.2-Astra")
   assert.equal(cfg.provider["codex-aeon"].models["gpt-6.2-astra"].fast, true)
   assert.deepEqual(cfg.provider["codex-aeon"].models["gpt-6.2-astra"].serviceTiers, ["priority"])

@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { appendFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import {
   brotliDecompressSync, gunzipSync, inflateSync, zstdDecompressSync,
@@ -14,11 +15,11 @@ import {
   ORBIT_WS_URL, buildOrbitHeaders, buildThreadStartParams,
 } from "../../lib/orbit-client.mjs";
 import {
-  CLOUD_BUILTIN_NAMESPACES, CLOUD_BUILTIN_TOOL_NAMES, LOCAL_TOOL_ALIAS_PREFIX,
+  CLOUD_BUILTIN_NAMESPACES, CLOUD_BUILTIN_TOOL_NAMES, LOCAL_TOOL_ALIAS_PREFIX, ORBIT_NATIVE_MODELS,
 } from "../../lib/constants.mjs";
+import { orbitImageUrl } from "../../lib/orbit-native-sidecar.mjs";
 
-const MODEL = "gpt-6.3-astra";
-const EFFORT = "medium";
+const VALID_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const DEFAULT_INSTRUCTIONS = "You are Codex. Use the provided tools to complete the user's task. Actually call tools instead of describing what you would do.";
 
 const usage = `Usage:
@@ -26,51 +27,19 @@ const usage = `Usage:
 
 Experimental OpenAI Responses HTTP endpoint. Orbit tool calls are returned to the
 Codex client as function_call/custom_tool_call items, then resumed from the next
-HTTP request. Exactly one model is accepted: ${MODEL} (${EFFORT}).`;
+HTTP request. Accepted models: ${ORBIT_NATIVE_MODELS.join(", ")}.`;
 
-const { values } = parseArgs({
-  options: {
-    root: { type: "string" },
-    port: { type: "string", default: "14332" },
-    log: { type: "string" },
-    "collect-ms": { type: "string", default: "450" },
-    "only-tools": { type: "string" },
-    "router-threshold": { type: "string", default: "80" },
-    help: { type: "boolean", default: false },
-  },
-});
-if (values.help) {
-  process.stdout.write(`${usage}\n`);
-  process.exit(0);
+let defaultRoot = "/tmp";
+let collectMs = 450;
+let routerThreshold = 80;
+let onlyTools = new Set();
+let auth = null;
+let logPath = null;
+
+export function resolveEffort(body) {
+  const effort = body?.reasoning?.effort;
+  return VALID_EFFORTS.has(effort) ? effort : "medium";
 }
-if (!values.root) {
-  process.stderr.write("native-tools: --root is required\n");
-  process.exit(2);
-}
-const defaultRoot = realpathSync(resolve(values.root));
-if (!statSync(defaultRoot).isDirectory()) {
-  process.stderr.write(`native-tools: not a directory: ${defaultRoot}\n`);
-  process.exit(2);
-}
-const port = Number.parseInt(values.port, 10);
-if (!Number.isInteger(port) || port < 1 || port > 65535) {
-  process.stderr.write("native-tools: invalid port\n");
-  process.exit(2);
-}
-const collectMs = Math.max(0, Number.parseInt(values["collect-ms"], 10) || 0);
-const routerThreshold = Math.max(1, Number.parseInt(values["router-threshold"], 10) || 80);
-const onlyTools = new Set(
-  String(values["only-tools"] || "")
-    .split(",")
-    .map(name => name.trim())
-    .filter(Boolean),
-);
-const auth = readLocalCodexAuth();
-if (!auth?.accessToken) {
-  process.stderr.write("native-tools: no local Codex login\n");
-  process.exit(1);
-}
-const logPath = values.log ? resolve(values.log) : null;
 
 function log(event, fields = {}) {
   const line = `${new Date().toISOString()} ${event} ${JSON.stringify(fields)}`;
@@ -92,18 +61,17 @@ function contentText(content) {
     .join("");
 }
 
-function contentImages(content) {
+export function contentImages(content) {
   if (!Array.isArray(content)) return [];
   const urls = [];
   for (const part of content) {
-    if (!part || typeof part !== "object") continue;
-    if (part.type === "input_image" && typeof part.image_url === "string") urls.push(part.image_url);
-    if (part.type === "image" && typeof part.url === "string") urls.push(part.url);
+    const url = orbitImageUrl(part);
+    if (url) urls.push(url);
   }
   return urls;
 }
 
-function collectInput(body) {
+export function collectInput(body) {
   const texts = [];
   const images = [];
   const input = body?.input;
@@ -119,7 +87,8 @@ function collectInput(body) {
       if (text.trim()) texts.push(text.trim());
       images.push(...contentImages(item.content));
       if (item.type === "input_text" && typeof item.text === "string" && item.text.trim()) texts.push(item.text.trim());
-      if (item.type === "input_image" && typeof item.image_url === "string") images.push(item.image_url);
+      const directImage = orbitImageUrl(item);
+      if (directImage) images.push(directImage);
     }
   }
   return { text: texts.join("\n\n"), images: [...new Set(images)] };
@@ -342,7 +311,7 @@ function toolOutputText(output) {
     return output.map(part => {
       if (typeof part === "string") return part;
       if (part?.type === "input_text" || part?.type === "text" || part?.type === "output_text") return part.text ?? "";
-      if (part?.type === "input_image") return "[image output omitted]";
+      if (orbitImageUrl(part)) return "[image output omitted]";
       return JSON.stringify(part);
     }).filter(Boolean).join("\n");
   }
@@ -355,8 +324,8 @@ function orbitToolResult(output) {
   const contentItems = [{ type: "inputText", text: text || "(empty tool output)" }];
   if (Array.isArray(output)) {
     for (const part of output) {
-      const url = part?.type === "input_image" ? part.image_url : part?.type === "image" ? part.url : null;
-      if (typeof url === "string" && url) contentItems.push({ type: "inputImage", imageUrl: url });
+      const url = orbitImageUrl(part);
+      if (url) contentItems.push({ type: "inputImage", imageUrl: url });
     }
   }
   return { contentItems, success: true };
@@ -479,10 +448,12 @@ function sendJsonResponse(res, { responseId, text, calls, model }) {
   res.end(JSON.stringify(responseBase(responseId, model, "completed", output, text)));
 }
 
-class OrbitSession {
-  constructor({ specs, meta, instructions, requestId, root, catalogText = "", routerMode = false }) {
+export class OrbitSession {
+  constructor({ specs, meta, instructions, requestId, root, model, effort = "medium", catalogText = "", routerMode = false }) {
     this.specs = specs;
     this.meta = meta;
+    this.model = model;
+    this.effort = effort;
     this.instructions = instructions || DEFAULT_INSTRUCTIONS;
     this.instructions += [
       "",
@@ -706,7 +677,7 @@ class OrbitSession {
   async start({ prompt, images }) {
     await this.connect();
     const start = await this.rpc("thread/start", {
-      ...buildThreadStartParams(MODEL, EFFORT),
+      ...buildThreadStartParams(this.model, this.effort),
       cwd: this.root,
       sandbox: "danger-full-access",
       runtime_workspace_roots: [this.root],
@@ -718,8 +689,8 @@ class OrbitSession {
     log("orbit_thread", {
       requestId: this.requestId,
       threadId: this.threadId,
-      model: MODEL,
-      effort: EFFORT,
+      model: this.model,
+      effort: this.effort,
       root: this.root,
       tools: this.specs.length,
     });
@@ -732,8 +703,8 @@ class OrbitSession {
       threadId: this.threadId,
       clientUserMessageId: randomUUID(),
       messageThreadId: randomUUID(),
-      model: MODEL,
-      effort: EFFORT,
+      model: this.model,
+      effort: this.effort,
       summary: "auto",
       input: [
         { type: "text", text: prompt || "继续。" },
@@ -741,7 +712,14 @@ class OrbitSession {
       ],
     });
     this.turnId = admission?.turn?.id ?? null;
-    log("orbit_turn", { requestId: this.requestId, threadId: this.threadId, turnId: this.turnId, images: images.length });
+    log("orbit_turn", {
+      requestId: this.requestId,
+      threadId: this.threadId,
+      turnId: this.turnId,
+      model: this.model,
+      effort: this.effort,
+      images: images.length,
+    });
   }
 
   async continueWithOutputs(outputs) {
@@ -789,12 +767,15 @@ const statesByResponse = new Map();
 const statesByCall = new Map();
 const sessions = new Set();
 
-function findSession(body, outputs) {
+export function findSession(body, outputs = [], model = "", { byResponse = statesByResponse, byCall = statesByCall } = {}) {
   const prev = typeof body?.previous_response_id === "string" ? body.previous_response_id.trim() : "";
-  if (prev && statesByResponse.has(prev)) return statesByResponse.get(prev);
+  if (prev && byResponse.has(prev)) {
+    const session = byResponse.get(prev);
+    if (session?.model === model) return session;
+  }
   for (const output of outputs) {
-    const entry = statesByCall.get(output.callId);
-    if (entry) return entry.session;
+    const entry = byCall.get(output.callId);
+    if (entry && entry.session?.model === model) return entry.session;
   }
   return null;
 }
@@ -836,147 +817,219 @@ function sendJson(res, status, body) {
   res.end(text);
 }
 
-const server = createServer(async (req, res) => {
-  const pathname = new URL(req.url, "http://127.0.0.1").pathname;
-  if (req.method === "GET" && pathname === "/health") {
-    sendJson(res, 200, { ok: true, model: MODEL, effort: EFFORT, root: defaultRoot, sessions: sessions.size });
-    return;
-  }
-  if (req.method !== "POST" || !/\/(v1\/)?responses\/?$/.test(pathname)) {
-    sendJson(res, 404, { error: { message: "not found" } });
-    return;
-  }
-
-  const requestId = randomUUID();
-  try {
-    const encodedRoot = String(req.headers["x-orbit-root-b64"] || "").trim();
-    const rawRoot = encodedRoot
-      ? Buffer.from(encodedRoot, "base64url").toString("utf8").trim()
-      : String(req.headers["x-orbit-root"] || "").trim();
-    const requestRoot = rawRoot ? realpathSync(rawRoot) : defaultRoot;
-    if (!statSync(requestRoot).isDirectory()) {
-      sendJson(res, 400, { error: { message: `not a directory: ${requestRoot}` } });
+function createSidecarServer() {
+  const server = createServer(async (req, res) => {
+    const pathname = new URL(req.url, "http://127.0.0.1").pathname;
+    if (req.method === "GET" && pathname === "/health") {
+      sendJson(res, 200, { ok: true, models: [...ORBIT_NATIVE_MODELS], root: defaultRoot, sessions: sessions.size });
       return;
     }
-    const raw = await readBody(req);
-    let body;
+    if (req.method !== "POST" || !/\/(v1\/)?responses\/?$/.test(pathname)) {
+      sendJson(res, 404, { error: { message: "not found" } });
+      return;
+    }
+
+    const requestId = randomUUID();
     try {
-      body = JSON.parse(raw);
-    } catch {
-      sendJson(res, 400, { error: { message: "invalid JSON" } });
-      return;
-    }
-    const model = String(body.model || "").split("/").pop();
-    if (model !== MODEL) {
-      sendJson(res, 400, { error: { message: `only ${MODEL} is accepted, got ${model || "(empty)"}` } });
-      return;
-    }
-
-    const outputs = collectToolOutputs(body);
-    const input = collectInput(body);
-    const existing = findSession(body, outputs);
-    let session = existing;
-    let mode = "new";
-    if (session && outputs.length > 0) {
-      mode = "continue_tools";
-    } else if (session) {
-      mode = "continue_user";
-    }
-
-    if (!session) {
-      const normalized = normalizeTools(body);
-      session = new OrbitSession({
-        specs: normalized.specs,
-        meta: normalized.meta,
-        instructions: typeof body.instructions === "string" ? body.instructions : "",
-        requestId,
-        root: requestRoot,
-        catalogText: normalized.catalogText,
-        routerMode: normalized.routerMode,
-      });
-      sessions.add(session);
-      log("http_request", {
-        requestId,
-        mode,
-        model,
-        root: requestRoot,
-        stream: body.stream === true,
-        previousResponseId: body.previous_response_id ?? null,
-        tools: normalized.specs.length,
-        routerMode: normalized.routerMode,
-        catalogChars: normalized.catalogText.length,
-        toolNames: normalized.specs.map(spec => spec.name),
-        toolTypes: collectRawTools(body).map(tool => tool?.type || "none"),
-        unsupportedTools: normalized.unsupported,
-        images: input.images.length,
-        promptChars: input.text.length,
-        instructionsChars: typeof body.instructions === "string" ? body.instructions.length : 0,
-        outputCalls: outputs.map(output => output.callId),
-      });
-      if (process.env.NATIVE_TOOLS_DUMP_DIR) {
-        writeFileSync(
-          resolve(process.env.NATIVE_TOOLS_DUMP_DIR, `${requestId}.json`),
-          JSON.stringify(body, null, 2),
-        );
+      const encodedRoot = String(req.headers["x-orbit-root-b64"] || "").trim();
+      const rawRoot = encodedRoot
+        ? Buffer.from(encodedRoot, "base64url").toString("utf8").trim()
+        : String(req.headers["x-orbit-root"] || "").trim();
+      const requestRoot = rawRoot ? realpathSync(rawRoot) : defaultRoot;
+      if (!statSync(requestRoot).isDirectory()) {
+        sendJson(res, 400, { error: { message: `not a directory: ${requestRoot}` } });
+        return;
       }
-      await session.start({ prompt: input.text, images: input.images });
-    } else {
-      log("http_request", {
-        requestId,
-        mode,
-        model,
-        stream: body.stream === true,
-        previousResponseId: body.previous_response_id ?? null,
-        images: input.images.length,
-        promptChars: input.text.length,
-        outputCalls: outputs.map(output => output.callId),
-      });
-      if (outputs.length > 0) {
-        await session.continueWithOutputs(outputs);
+      const raw = await readBody(req);
+      let body;
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        sendJson(res, 400, { error: { message: "invalid JSON" } });
+        return;
+      }
+      const model = String(body.model || "").split("/").pop().trim().toLowerCase();
+      if (!ORBIT_NATIVE_MODELS.includes(model)) {
+        sendJson(res, 400, {
+          error: {
+            message: `unsupported model ${model || "(empty)"}; allowed: ${ORBIT_NATIVE_MODELS.join(", ")}`,
+            type: "invalid_request_error",
+          },
+        });
+        return;
+      }
+      const effort = resolveEffort(body);
+
+      const outputs = collectToolOutputs(body);
+      const input = collectInput(body);
+      const existing = findSession(body, outputs, model);
+      let session = existing;
+      let mode = "new";
+      if (session && outputs.length > 0) {
+        mode = "continue_tools";
+      } else if (session) {
+        mode = "continue_user";
+      }
+
+      if (!session) {
+        const normalized = normalizeTools(body);
+        session = new OrbitSession({
+          specs: normalized.specs,
+          meta: normalized.meta,
+          instructions: typeof body.instructions === "string" ? body.instructions : "",
+          requestId,
+          root: requestRoot,
+          model,
+          effort,
+          catalogText: normalized.catalogText,
+          routerMode: normalized.routerMode,
+        });
+        sessions.add(session);
+        log("http_request", {
+          requestId,
+          mode,
+          model,
+          effort,
+          root: requestRoot,
+          stream: body.stream === true,
+          previousResponseId: body.previous_response_id ?? null,
+          tools: normalized.specs.length,
+          routerMode: normalized.routerMode,
+          catalogChars: normalized.catalogText.length,
+          toolNames: normalized.specs.map(spec => spec.name),
+          toolTypes: collectRawTools(body).map(tool => tool?.type || "none"),
+          unsupportedTools: normalized.unsupported,
+          images: input.images.length,
+          promptChars: input.text.length,
+          instructionsChars: typeof body.instructions === "string" ? body.instructions.length : 0,
+          outputCalls: outputs.map(output => output.callId),
+        });
+        if (process.env.NATIVE_TOOLS_DUMP_DIR) {
+          writeFileSync(
+            resolve(process.env.NATIVE_TOOLS_DUMP_DIR, `${requestId}.json`),
+            JSON.stringify(body, null, 2),
+          );
+        }
+        await session.start({ prompt: input.text, images: input.images });
       } else {
-        await session.addMessage({ prompt: input.text, images: input.images });
+        log("http_request", {
+          requestId,
+          mode,
+          model,
+          effort: session.effort,
+          stream: body.stream === true,
+          previousResponseId: body.previous_response_id ?? null,
+          images: input.images.length,
+          promptChars: input.text.length,
+          outputCalls: outputs.map(output => output.callId),
+        });
+        if (outputs.length > 0) {
+          await session.continueWithOutputs(outputs);
+        } else {
+          await session.addMessage({ prompt: input.text, images: input.images });
+        }
       }
+
+      const boundary = await session.waitForBoundary();
+      const responseId = `resp_${randomUUID()}`;
+      statesByResponse.set(responseId, session);
+      for (const call of boundary.calls) statesByCall.set(call.callId, { session, call });
+      log("http_response", {
+        requestId,
+        responseId,
+        mode,
+        model: session.model,
+        textChars: boundary.text.length,
+        toolCalls: boundary.calls.map(call => ({
+          callId: call.callId,
+          name: call.name,
+          namespace: call.namespace || "",
+          kind: call.kind,
+        })),
+        done: boundary.done,
+      });
+      const payload = { responseId, text: boundary.text, calls: boundary.calls, model: session.model };
+      if (body.stream === true) sendSseResponse(res, payload);
+      else sendJsonResponse(res, payload);
+    } catch (error) {
+      log("request_error", { requestId, error: clip(error?.message || String(error), 1000) });
+      if (!res.headersSent) sendJson(res, 500, { error: { message: error?.message || String(error) } });
+      else res.end();
     }
-
-    const boundary = await session.waitForBoundary();
-    const responseId = `resp_${randomUUID()}`;
-    statesByResponse.set(responseId, session);
-    for (const call of boundary.calls) statesByCall.set(call.callId, { session, call });
-    log("http_response", {
-      requestId,
-      responseId,
-      mode,
-      textChars: boundary.text.length,
-      toolCalls: boundary.calls.map(call => ({
-        callId: call.callId,
-        name: call.name,
-        namespace: call.namespace || "",
-        kind: call.kind,
-      })),
-      done: boundary.done,
-    });
-    const payload = { responseId, text: boundary.text, calls: boundary.calls, model: MODEL };
-    if (body.stream === true) sendSseResponse(res, payload);
-    else sendJsonResponse(res, payload);
-  } catch (error) {
-    log("request_error", { requestId, error: clip(error?.message || String(error), 1000) });
-    if (!res.headersSent) sendJson(res, 500, { error: { message: error?.message || String(error) } });
-    else res.end();
-  }
-});
-
-server.on("upgrade", (_req, socket) => {
-  socket.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-  socket.destroy();
-});
-
-server.listen(port, "127.0.0.1", () => {
-  log("listening", { port, root: defaultRoot, model: MODEL, effort: EFFORT, collectMs, logPath });
-});
-
-for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.on(signal, () => {
-    for (const session of sessions) session.close();
-    server.close(() => process.exit(0));
   });
+
+  server.on("upgrade", (_req, socket) => {
+    socket.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    socket.destroy();
+  });
+
+  return server;
 }
+
+function startCliServer() {
+  const { values } = parseArgs({
+    options: {
+      root: { type: "string" },
+      port: { type: "string", default: "14332" },
+      log: { type: "string" },
+      "collect-ms": { type: "string", default: "450" },
+      "only-tools": { type: "string" },
+      "router-threshold": { type: "string", default: "80" },
+      help: { type: "boolean", default: false },
+    },
+  });
+  if (values.help) {
+    process.stdout.write(`${usage}\n`);
+    process.exit(0);
+  }
+  if (!values.root) {
+    process.stderr.write("native-tools: --root is required\n");
+    process.exit(2);
+  }
+  defaultRoot = realpathSync(resolve(values.root));
+  if (!statSync(defaultRoot).isDirectory()) {
+    process.stderr.write(`native-tools: not a directory: ${defaultRoot}\n`);
+    process.exit(2);
+  }
+  const port = Number.parseInt(values.port, 10);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    process.stderr.write("native-tools: invalid port\n");
+    process.exit(2);
+  }
+  collectMs = Math.max(0, Number.parseInt(values["collect-ms"], 10) || 0);
+  routerThreshold = Math.max(1, Number.parseInt(values["router-threshold"], 10) || 80);
+  onlyTools = new Set(
+    String(values["only-tools"] || "")
+      .split(",")
+      .map(name => name.trim())
+      .filter(Boolean),
+  );
+  auth = readLocalCodexAuth();
+  if (!auth?.accessToken) {
+    process.stderr.write("native-tools: no local Codex login\n");
+    process.exit(1);
+  }
+  logPath = values.log ? resolve(values.log) : null;
+
+  const server = createSidecarServer();
+  server.listen(port, "127.0.0.1", () => {
+    log("listening", { port, root: defaultRoot, models: [...ORBIT_NATIVE_MODELS], collectMs, logPath });
+  });
+
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    process.on(signal, () => {
+      for (const session of sessions) session.close();
+      server.close(() => process.exit(0));
+    });
+  }
+}
+
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+})();
+if (isMain) startCliServer();

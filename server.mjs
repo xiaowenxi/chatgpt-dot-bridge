@@ -35,11 +35,11 @@ import {
   listLiveModels,
   readAccountRateLimits,
 } from "./lib/aeon-client.mjs"
-import { executeOrbitRequest, getOrbitStats, requestNeedsLegacy, resolveOrbitEffort, resolveOrbitMode } from "./lib/orbit-client.mjs"
+import { executeOrbitRequest, getOrbitStats, resolveOrbitEffort, resolveOrbitMode } from "./lib/orbit-client.mjs"
 import { resolveOrbitToolsRoot } from "./lib/orbit-tools-bridge.mjs"
 import {
   executeOrbitNativeResponse,
-  orbitNativeRequestInfo,
+  orbitRoute,
 } from "./lib/orbit-native-sidecar.mjs"
 import {
   buildModelsListResponse,
@@ -219,6 +219,7 @@ export function createDotGateway({
   orbitMode,
   orbitEffort,
   orbitClient,
+  orbitLegacyFallback,
   orbitToolsRoot = process.env.CHATGPT_DOT_ORBIT_ROOT,
 } = {}) {
   const store = new StateStore(statePath, port)
@@ -867,24 +868,30 @@ export function createDotGateway({
         else parsed = parseChatRequest(body, defaults)
 
         const proto = pathname.endsWith("/responses") ? "responses" : pathname.endsWith("/messages") ? "anthropic" : "chat"
-        const nativeInfo = proto === "responses" ? orbitNativeRequestInfo(body) : { enabled: false }
-        if (proto === "responses" && orbitOn && nativeInfo.enabled) {
-          const root = resolveOrbitToolsRoot(body, orbitToolsRoot)
-          const orbitRes = await executeOrbitNativeResponse({
-            body,
-            root,
-            signal: reqCtl.signal,
-          })
-          await pipeWebResponse(orbitRes, res, req)
-          return
-        }
-        if (orbitOn && !requestNeedsLegacy(proto, body)) {
-          const orbitRes = await executeOrbitRequest({
-            protocol: proto, body, cred, client: orbitClient, signal: reqCtl.signal,
-            effort: resolveOrbitEffort(orbitEffort ?? store.get().orbitEffort),
-          })
-          await pipeWebResponse(orbitRes, res, req)
-          return
+        if (orbitOn) {
+          const fallback = typeof orbitLegacyFallback === "boolean" ? orbitLegacyFallback : Boolean(s.orbitLegacyFallback)
+          const route = orbitRoute(proto, body, fallback)
+          if (route.native) {
+            const root = resolveOrbitToolsRoot(body, orbitToolsRoot)
+            const orbitRes = await executeOrbitNativeResponse({
+              body,
+              root,
+              signal: reqCtl.signal,
+            })
+            await pipeWebResponse(orbitRes, res, req)
+            return
+          }
+          if (route.text) {
+            const orbitRes = await executeOrbitRequest({
+              protocol: proto, body, cred, client: orbitClient, signal: reqCtl.signal,
+              effort: resolveOrbitEffort(orbitEffort ?? store.get().orbitEffort),
+            })
+            await pipeWebResponse(orbitRes, res, req)
+            return
+          }
+          if (route.blocked) {
+            return sendJSON(res, 400, route.blocked, req)
+          }
         }
 
         const webRes = await executeProtocolRequest(parsed, cred, {
