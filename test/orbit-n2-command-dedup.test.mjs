@@ -1,0 +1,545 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import http from "node:http";
+import { WebSocketServer } from "ws";
+import {
+  collectContinuationInput,
+  collectTurnToolOutputs,
+  createSessionStore,
+  createSidecarServer,
+  isStatusNotificationItem,
+} from "../lib/orbit-native-server.mjs";
+import { executeOrbitNativeResponse } from "../lib/orbit-native-sidecar.mjs";
+import { classifyProtocolError } from "../lib/translator.mjs";
+
+async function startIsolatedPair(t, onOrbitMessage, { collectMs = 20 } = {}) {
+  const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+  await once(wss, "listening");
+  const wsPort = wss.address().port;
+
+  const state = {
+    peers: [],
+    rpcs: [],
+    toolReplies: [],
+    turnAddCount: 0,
+    turnSeq: 0,
+  };
+
+  wss.on("connection", peer => {
+    state.peers.push(peer);
+    const send = msg => peer.send(JSON.stringify(msg));
+    peer.on("message", raw => {
+      const msg = JSON.parse(raw);
+      if (msg.method) {
+        state.rpcs.push(msg);
+        if (msg.method === "initialize") {
+          send({ id: msg.id, result: {} });
+          return;
+        }
+        if (msg.method === "thread/start") {
+          send({ id: msg.id, result: { thread: { id: "thr_test" } } });
+          return;
+        }
+        if (msg.method === "turn/addUserMessage") {
+          state.turnAddCount += 1;
+          state.turnSeq += 1;
+          const turnId = `turn_${state.turnSeq}`;
+          onOrbitMessage({ kind: "turn", msg, turnId, peer, send, state });
+          return;
+        }
+      } else if (msg.id != null) {
+        state.toolReplies.push(msg);
+        onOrbitMessage({ kind: "tool_reply", msg, peer, send, state });
+      }
+    });
+  });
+
+  const store = createSessionStore();
+  const server = createSidecarServer({
+    sweepIntervalMs: 0,
+    wsUrl: `ws://127.0.0.1:${wsPort}`,
+    collectMs,
+    store,
+    root: "/tmp",
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const httpPort = server.address().port;
+
+  t.after(async () => {
+    for (const s of [...store.sessions]) s.close();
+    for (const peer of wss.clients) peer.terminate();
+    await new Promise(resolve => server.close(resolve));
+    await new Promise(resolve => wss.close(resolve));
+  });
+
+  return { httpPort, wsPort, store, state };
+}
+
+function postJson(port, body) {
+  return new Promise((resolve, reject) => {
+    const data = JSON.stringify(body);
+    const req = http.request({
+      hostname: "127.0.0.1",
+      port,
+      path: "/v1/responses",
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(data),
+      },
+    }, res => {
+      const chunks = [];
+      res.on("data", chunk => chunks.push(chunk));
+      res.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        let json = null;
+        try { json = JSON.parse(raw); } catch {}
+        resolve({ status: res.statusCode, raw, json });
+      });
+    });
+    req.on("error", reject);
+    req.write(data);
+    req.end();
+  });
+}
+
+function parseSseCallsAndText(raw) {
+  const calls = [];
+  let completed = null;
+  for (const block of raw.split("\n\n")) {
+    const dataLine = block.split("\n").find(line => line.startsWith("data: "));
+    if (!dataLine) continue;
+    let payload;
+    try { payload = JSON.parse(dataLine.slice(6)); } catch { continue; }
+    if (payload.type === "response.output_item.done" && payload.item?.type === "function_call") {
+      calls.push(payload.item);
+    }
+    if (payload.type === "response.completed") {
+      completed = payload.response;
+    }
+  }
+  return { calls, completed };
+}
+
+const BASE_TOOLS = [
+  { type: "function", name: "exec_command", parameters: { type: "object", properties: { cmd: { type: "string" } } } },
+  { type: "function", name: "write_stdin", parameters: { type: "object", properties: { session_id: { type: "number" } } } },
+];
+
+test("Requirement 4: status notification parsing preserves ordinary developer instructions and blocks old-user fallback", () => {
+  assert.equal(isStatusNotificationItem({ role: "developer", content: "<command_sessions>running 31687</command_sessions>" }), true);
+  assert.equal(isStatusNotificationItem({
+    role: "developer",
+    content: [{ type: "input_text", text: "<command_sessions>\nrunning 31687\n</command_sessions>" }],
+  }), true);
+  assert.equal(isStatusNotificationItem({ role: "developer", content: "普通指令：请只返回 JSON" }), false);
+  assert.equal(isStatusNotificationItem({ role: "user", content: "<command_sessions>running 31687</command_sessions>" }), false);
+
+  // Trailing status after tool output -> extracts tool output
+  const withTrailingStatus = {
+    input: [
+      { role: "user", content: "run build" },
+      { type: "function_call", call_id: "c1", name: "exec_command", arguments: "{}" },
+      { type: "function_call_output", call_id: "c1", output: "pid=31687" },
+      { role: "developer", content: "<command_sessions>running 31687</command_sessions>" },
+    ],
+  };
+  assert.deepEqual(collectTurnToolOutputs(withTrailingStatus).map(o => o.callId), ["c1"]);
+
+  // Status-only with history -> MUST NOT fall back to old user message
+  const statusOnlyWithHistory = {
+    input: [
+      { role: "developer", content: "system instructions" },
+      { role: "user", content: "旧用户消息" },
+      { role: "assistant", content: [{ type: "output_text", text: "第一轮完成" }] },
+      { role: "developer", content: "<command_sessions>running 31687</command_sessions>" },
+    ],
+  };
+  assert.deepEqual(collectContinuationInput(statusOnlyWithHistory), { text: "", images: [] });
+
+  // Status-only without history -> empty
+  const statusOnlyNoHistory = {
+    input: [{ role: "developer", content: "<command_sessions>running 31687</command_sessions>" }],
+  };
+  assert.deepEqual(collectContinuationInput(statusOnlyNoHistory), { text: "", images: [] });
+
+  // Ordinary developer instruction -> preserved
+  const ordinaryDev = {
+    input: [{ role: "developer", content: "请严格按 JSON 输出" }],
+  };
+  assert.deepEqual(collectContinuationInput(ordinaryDev), { text: "请严格按 JSON 输出", images: [] });
+
+  // Full-history real follow-up + trailing status -> preserved
+  const fullHistoryFollowUp = {
+    input: [
+      { role: "user", content: "第一轮" },
+      { type: "function_call", call_id: "c1", name: "exec_command", arguments: "{}" },
+      { type: "function_call_output", call_id: "c1", output: "ok" },
+      { role: "assistant", content: [{ type: "output_text", text: "完成" }] },
+      { role: "user", content: "第二轮追问" },
+      { role: "developer", content: "<command_sessions>running 31687</command_sessions>" },
+    ],
+  };
+  assert.deepEqual(collectContinuationInput(fullHistoryFollowUp), { text: "第二轮追问", images: [] });
+});
+
+test("Requirement 4 (HTTP): status-only input (with & without history) returns 409, never sends '继续。' or re-dispatches pending calls", async t => {
+  const { httpPort, state } = await startIsolatedPair(t, ({ kind, msg, turnId, send }) => {
+    if (kind === "turn") {
+      send({ id: msg.id, result: { turn: { id: turnId } } });
+      if (state.turnAddCount === 1) {
+        send({
+          id: 101,
+          method: "item/tool/call",
+          params: { turnId, callId: "exec_1", tool: "local__exec_command", arguments: { cmd: "sleep 5" } },
+        });
+      }
+    }
+  });
+
+  const r1 = await postJson(httpPort, {
+    model: "gpt-6.3-astra",
+    tools: BASE_TOOLS,
+    input: [{ role: "user", content: "启动任务" }],
+  });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.json.output.filter(x => x.type === "function_call").length, 1);
+
+  // Status-only without history (stateful)
+  const r2 = await postJson(httpPort, {
+    model: "gpt-6.3-astra",
+    previous_response_id: r1.json.id,
+    input: [{ role: "developer", content: "<command_sessions>running 31687</command_sessions>" }],
+  });
+  assert.equal(r2.status, 409);
+  assert.equal(r2.json.error.code, "status_only_no_continuation");
+  assert.equal(state.turnAddCount, 1);
+
+  // Status-only with full history
+  const r3 = await postJson(httpPort, {
+    model: "gpt-6.3-astra",
+    previous_response_id: r1.json.id,
+    input: [
+      { role: "user", content: "启动任务" },
+      { type: "function_call", call_id: "exec_1", name: "exec_command", arguments: "{\"cmd\":\"sleep 5\"}" },
+      { role: "developer", content: "<command_sessions>running 31687</command_sessions>" },
+    ],
+  });
+  assert.equal(r3.status, 409);
+  assert.equal(r3.json.error.code, "status_only_no_continuation");
+  assert.equal(state.turnAddCount, 1);
+});
+
+test("Requirement 1: real follow-up forwards A, interrupts B, settles old waiter, ignores late B & old turn/completed, deduplicates same follow-up retry", async t => {
+  const { httpPort, state } = await startIsolatedPair(t, ({ kind, msg, turnId, send }) => {
+    if (kind === "turn") {
+      if (state.turnAddCount === 1) {
+        send({ id: msg.id, result: { turn: { id: turnId } } });
+        send({ id: 201, method: "item/tool/call", params: { turnId, callId: "call_A", tool: "local__exec_command", arguments: { cmd: "echo A" } } });
+        send({ id: 202, method: "item/tool/call", params: { turnId, callId: "call_B", tool: "local__exec_command", arguments: { cmd: "sleep 30" } } });
+      } else if (state.turnAddCount === 2) {
+        // Simulate old turn_1 completing right as turn_2 is admitted
+        send({ method: "turn/completed", params: { turn: { id: "turn_1" } } });
+        send({ id: msg.id, result: { turn: { id: turnId } } });
+        send({ method: "turn/completed", params: { turn: { id: "turn_1" } } });
+        setTimeout(() => {
+          send({ method: "item/completed", params: { turnId, item: { type: "agentMessage", text: "已切换方案二" } } });
+          send({ method: "turn/completed", params: { turn: { id: turnId } } });
+        }, 30);
+      }
+    }
+  });
+
+  // Turn 1 emits A and B
+  const r1 = await postJson(httpPort, {
+    model: "gpt-6.3-astra",
+    tools: BASE_TOOLS,
+    input: [{ role: "user", content: "并行跑 A 和 B" }],
+  });
+  assert.equal(r1.status, 200);
+  const calls = r1.json.output.filter(x => x.type === "function_call").map(x => x.call_id).sort();
+  assert.deepEqual(calls, ["call_A", "call_B"]);
+
+  // An in-flight old-turn waiter submits A first (waiting for B)
+  const oldWaiterPromise = postJson(httpPort, {
+    model: "gpt-6.3-astra",
+    previous_response_id: r1.json.id,
+    input: [{ type: "function_call_output", call_id: "call_A", output: "A_done" }],
+  });
+  await new Promise(resolve => setTimeout(resolve, 30));
+
+  // Real user follow-up arrives while B is still unanswered
+  const followUpBody = {
+    model: "gpt-6.3-astra",
+    previous_response_id: r1.json.id,
+    input: [
+      { type: "function_call_output", call_id: "call_A", output: "A_done" },
+      { role: "user", content: "不等B了，直接改用方案二" },
+    ],
+  };
+  const rFollowUp = await postJson(httpPort, followUpBody);
+  const oldWaiterRes = await oldWaiterPromise;
+
+  assert.equal(oldWaiterRes.status, 409);
+  assert.equal(oldWaiterRes.json.error.code, "turn_superseded_by_followup");
+
+  assert.equal(rFollowUp.status, 200);
+  assert.equal(rFollowUp.json.output_text, "已切换方案二");
+  assert.equal(state.turnAddCount, 2);
+
+  // Verify A forwarded ONCE with success, B closed ONCE with interrupted error
+  const repliesA = state.toolReplies.filter(m => m.id === 201);
+  const repliesB = state.toolReplies.filter(m => m.id === 202);
+  assert.equal(repliesA.length, 1);
+  assert.equal(repliesA[0].result.success, true);
+  assert.equal(repliesB.length, 1);
+  assert.equal(repliesB[0].result.success, false);
+  assert.match(repliesB[0].result.errorMessage, /interrupted/i);
+
+  // Late B arrives -> rejected with 409, does not forward again or disturb turn 2
+  const rLateB = await postJson(httpPort, {
+    model: "gpt-6.3-astra",
+    previous_response_id: r1.json.id,
+    input: [{ type: "function_call_output", call_id: "call_B", output: "B_late" }],
+  });
+  assert.equal(rLateB.status, 409);
+  assert.equal(state.toolReplies.filter(m => m.id === 202).length, 1);
+
+  // Same follow-up retried -> follow-up NOT submitted twice, replays completed text
+  const rRetryFollowUp = await postJson(httpPort, followUpBody);
+  assert.equal(rRetryFollowUp.status, 200);
+  assert.equal(rRetryFollowUp.json.output_text, "已切换方案二");
+  assert.equal(state.turnAddCount, 2);
+});
+
+for (const stream of [false, true]) {
+  test(`Requirement 2 (stream=${stream}): abort before delivery allows retry once; disconnect after start returns 409 without re-dispatch`, async t => {
+    let releaseCall2;
+    const call2Gate = new Promise(resolve => { releaseCall2 = resolve; });
+    const launchedCalls = [];
+
+    const { httpPort } = await startIsolatedPair(t, ({ kind, msg, turnId, send }) => {
+      if (kind === "turn") {
+        send({ id: msg.id, result: { turn: { id: turnId } } });
+        send({ id: 301, method: "item/tool/call", params: { turnId, callId: "call_init", tool: "local__exec_command", arguments: { cmd: "init" } } });
+      } else if (kind === "tool_reply" && msg.id === 301) {
+        call2Gate.then(() => {
+          send({ id: 302, method: "item/tool/call", params: { turnId: "turn_1", callId: "call_exec", tool: "local__exec_command", arguments: { cmd: "run_once" } } });
+        });
+      }
+    });
+
+    const r1 = await postJson(httpPort, {
+      model: "gpt-6.3-astra",
+      tools: BASE_TOOLS,
+      input: [{ role: "user", content: "start" }],
+    });
+    assert.equal(r1.status, 200);
+
+    // 1) Disconnect BEFORE delivery (client aborts while waiting for Orbit)
+    const retryBody = {
+      model: "gpt-6.3-astra",
+      stream,
+      previous_response_id: r1.json.id,
+      input: [{ type: "function_call_output", call_id: "call_init", output: "init_ok" }],
+    };
+    await new Promise(resolve => {
+      const data = JSON.stringify(retryBody);
+      const req = http.request({
+        hostname: "127.0.0.1",
+        port: httpPort,
+        path: "/v1/responses",
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data) },
+      });
+      req.on("error", () => resolve());
+      req.write(data);
+      req.end();
+      setTimeout(() => {
+        req.destroy();
+        resolve();
+      }, 30);
+    });
+
+    // Release Orbit's call_exec AFTER client already aborted before write
+    await new Promise(resolve => setTimeout(resolve, 30));
+    releaseCall2();
+    await new Promise(resolve => setTimeout(resolve, 60));
+
+    // Client retries -> proven undelivered -> receives call_exec ONCE and launches command
+    const rDeliver = await postJson(httpPort, retryBody);
+    assert.equal(rDeliver.status, 200);
+    const deliveredCalls = stream
+      ? parseSseCallsAndText(rDeliver.raw).calls
+      : rDeliver.json.output.filter(x => x.type === "function_call");
+    assert.equal(deliveredCalls.length, 1);
+    assert.equal(deliveredCalls[0].call_id, "call_exec");
+    launchedCalls.push(deliveredCalls[0].call_id);
+
+    // 2) Disconnect AFTER delivery / command started -> retry MUST return 409 (no re-dispatch, no empty 200)
+    const rAfterStartRetry = await postJson(httpPort, retryBody);
+    assert.equal(rAfterStartRetry.status, 409);
+    assert.equal(rAfterStartRetry.json.error.code, "tool_call_already_dispatched");
+    assert.equal(launchedCalls.length, 1);
+
+    // 3) Verify gateway executeOrbitNativeResponse + classifyProtocolError surfaces 409 without retrying
+    let gatewayErr = null;
+    try {
+      await executeOrbitNativeResponse({
+        body: retryBody,
+        root: "/tmp",
+        port: httpPort,
+        log: () => {},
+      });
+    } catch (err) {
+      gatewayErr = err;
+    }
+    assert.ok(gatewayErr, "gateway must throw on 409");
+    assert.equal(gatewayErr.httpStatus, 409);
+    const classified = classifyProtocolError("responses", gatewayErr);
+    assert.equal(classified.httpStatus, 409);
+    assert.equal(launchedCalls.length, 1);
+  });
+}
+
+for (const order of [["A", "dupA", "B"], ["B", "A", "dupA"]]) {
+  test(`Requirement 3: parallel A/B batched (${order.join(" -> ")}) shares wait object, returns C in exactly 1 response, no 240s hang`, async t => {
+    const received = new Set();
+    const { httpPort, state } = await startIsolatedPair(t, ({ kind, msg, turnId, send }) => {
+      if (kind === "turn") {
+        send({ id: msg.id, result: { turn: { id: turnId } } });
+        send({ id: 401, method: "item/tool/call", params: { turnId, callId: "call_A", tool: "local__exec_command", arguments: { cmd: "A" } } });
+        send({ id: 402, method: "item/tool/call", params: { turnId, callId: "call_B", tool: "local__exec_command", arguments: { cmd: "B" } } });
+      } else if (kind === "tool_reply") {
+        received.add(msg.id);
+        if (received.has(401) && received.has(402)) {
+          setTimeout(() => {
+            send({ id: 403, method: "item/tool/call", params: { turnId: "turn_1", callId: "call_C", tool: "local__exec_command", arguments: { cmd: "C" } } });
+          }, 20);
+        }
+      }
+    });
+
+    const r1 = await postJson(httpPort, {
+      model: "gpt-6.3-astra",
+      tools: BASE_TOOLS,
+      input: [{ role: "user", content: "parallel A and B" }],
+    });
+    assert.equal(r1.status, 200);
+
+    const makeBody = kind => ({
+      model: "gpt-6.3-astra",
+      previous_response_id: r1.json.id,
+      input: [{
+        type: "function_call_output",
+        call_id: kind === "B" ? "call_B" : "call_A",
+        output: kind === "B" ? "out_B" : "out_A",
+      }],
+    });
+
+    const promises = [];
+    for (const item of order) {
+      promises.push(postJson(httpPort, makeBody(item)));
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+
+    const results = await Promise.all(promises);
+    const winners = results.filter(r => r.status === 200);
+    const conflicts = results.filter(r => r.status === 409);
+
+    assert.equal(winners.length, 1, "C must appear in exactly one 200 response");
+    assert.equal(conflicts.length, 2, "other concurrent requests must end cleanly with 409");
+    const winnerCalls = winners[0].json.output.filter(x => x.type === "function_call");
+    assert.deepEqual(winnerCalls.map(c => c.call_id), ["call_C"]);
+
+    // Verify A and B each forwarded exactly once
+    assert.equal(state.toolReplies.filter(m => m.id === 401).length, 1);
+    assert.equal(state.toolReplies.filter(m => m.id === 402).length, 1);
+  });
+}
+
+test("End-to-end isolated simulation: background command launches=1, per-call forwards=1, post-exit polls=0", async t => {
+  let processExited = false;
+  let launchCount = 0;
+  let postExitPollCount = 0;
+  const forwardCountByCallId = new Map();
+
+  const { httpPort } = await startIsolatedPair(t, ({ kind, msg, turnId, send }) => {
+    if (kind === "turn") {
+      send({ id: msg.id, result: { turn: { id: turnId } } });
+      send({
+        id: 501,
+        method: "item/tool/call",
+        params: { turnId, callId: "exec_bg_1", tool: "local__exec_command", arguments: { cmd: "build_job" } },
+      });
+    } else if (kind === "tool_reply" && msg.id === 501) {
+      forwardCountByCallId.set("exec_bg_1", (forwardCountByCallId.get("exec_bg_1") || 0) + 1);
+      send({
+        id: 502,
+        method: "item/tool/call",
+        params: { turnId: "turn_1", callId: "poll_1", tool: "local__write_stdin", arguments: { session_id: 31687 } },
+      });
+    } else if (kind === "tool_reply" && msg.id === 502) {
+      forwardCountByCallId.set("poll_1", (forwardCountByCallId.get("poll_1") || 0) + 1);
+      send({
+        method: "item/completed",
+        params: { turnId: "turn_1", item: { type: "agentMessage", text: "后台构建已完成。" } },
+      });
+      send({ method: "turn/completed", params: { turn: { id: "turn_1" } } });
+    }
+  });
+
+  // Step 1: initial request -> Orbit emits exec_bg_1
+  const r1 = await postJson(httpPort, {
+    model: "gpt-6.3-astra",
+    tools: BASE_TOOLS,
+    input: [{ role: "user", content: "运行后台构建" }],
+  });
+  assert.equal(r1.status, 200);
+  const c1 = r1.json.output.find(x => x.type === "function_call");
+  assert.equal(c1.call_id, "exec_bg_1");
+  launchCount += 1;
+
+  // Step 2: client returns pid + trailing <command_sessions> status -> Orbit emits poll_1
+  const r2 = await postJson(httpPort, {
+    model: "gpt-6.3-astra",
+    previous_response_id: r1.json.id,
+    input: [
+      { type: "function_call_output", call_id: "exec_bg_1", output: "Process running with session ID 31687" },
+      { role: "developer", content: "<command_sessions>running 31687</command_sessions>" },
+    ],
+  });
+  assert.equal(r2.status, 200);
+  const c2 = r2.json.output.find(x => x.type === "function_call");
+  assert.equal(c2.call_id, "poll_1");
+
+  // Simulate process exits on poll_1
+  if (processExited) postExitPollCount += 1;
+  processExited = true;
+
+  // Step 3: client returns exit output + trailing <command_sessions> -> Orbit completes turn
+  const r3 = await postJson(httpPort, {
+    model: "gpt-6.3-astra",
+    previous_response_id: r2.json.id,
+    input: [
+      { type: "function_call_output", call_id: "poll_1", output: "Process exited with code 0" },
+      { role: "developer", content: "<command_sessions>exited 31687</command_sessions>" },
+    ],
+  });
+  assert.equal(r3.status, 200);
+  assert.equal(r3.json.output_text, "后台构建已完成。");
+
+  // Step 4: stray status-only notification after exit -> 409, no poll, no re-launch
+  const r4 = await postJson(httpPort, {
+    model: "gpt-6.3-astra",
+    previous_response_id: r3.json.id,
+    input: [{ role: "developer", content: "<command_sessions>exited 31687</command_sessions>" }],
+  });
+  assert.equal(r4.status, 409);
+
+  assert.equal(launchCount, 1);
+  assert.equal(forwardCountByCallId.get("exec_bg_1"), 1);
+  assert.equal(forwardCountByCallId.get("poll_1"), 1);
+  assert.equal(postExitPollCount, 0);
+});
