@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { OrbitSession } from "../lib/orbit-native-server.mjs";
+import {
+  OrbitSession,
+  collectContinuationInput,
+  collectToolOutputs,
+  collectTurnToolOutputs,
+  findSession,
+} from "../lib/orbit-native-server.mjs";
 
 function createSession() {
   const sent = [];
@@ -175,4 +181,83 @@ test("(d) duplicate tool output after the session moved on fails fast instead of
     /already submitted and session has moved on/,
   );
   assert.equal(sent.filter(msg => msg.id === 7).length, 1);
+});
+
+test("(e) stateless full-history follow-up user turn after completed tool calls routes to continue_user instead of stale continue_tools", () => {
+  const fullHistoryBody = {
+    model: "gpt-6.3-astra",
+    previous_response_id: null,
+    input: [
+      { role: "developer", content: "system instructions and AGENTS.md" },
+      { role: "user", content: [{ type: "input_text", text: "第一轮：查目录" }] },
+      { type: "function_call", call_id: "exec_old_1", name: "exec_command", arguments: "{}" },
+      { type: "function_call_output", call_id: "exec_old_1", output: "file1.txt" },
+      { type: "function_call", call_id: "exec_new_2", name: "apply_patch", arguments: "{}" },
+      { type: "function_call_output", call_id: "exec_new_2", output: "patched" },
+      { role: "assistant", content: [{ type: "output_text", text: "第一轮已完成修改。" }] },
+      { role: "user", content: [{ type: "input_text", text: "第二轮：继续检查刚才的修改" }] },
+    ],
+  };
+
+  const allOutputs = collectToolOutputs(fullHistoryBody);
+  const turnOutputs = collectTurnToolOutputs(fullHistoryBody);
+  assert.equal(allOutputs.length, 2);
+  assert.deepEqual(turnOutputs, []);
+
+  const olderSession = { model: "gpt-6.3-astra", id: "old" };
+  const newerSession = { model: "gpt-6.3-astra", id: "new" };
+  const byCall = new Map([
+    ["exec_old_1", { session: olderSession, call: { callId: "exec_old_1" } }],
+    ["exec_new_2", { session: newerSession, call: { callId: "exec_new_2" } }],
+  ]);
+  assert.equal(findSession(fullHistoryBody, allOutputs, "gpt-6.3-astra", { byResponse: new Map(), byCall }), newerSession);
+
+  const contInput = collectContinuationInput(fullHistoryBody);
+  assert.equal(contInput.text, "第二轮：继续检查刚才的修改");
+});
+
+test("(f) stateless full-history tool retry with earlier answered steps and current-step duplicate replays idempotently", async () => {
+  const { session, sent } = createSession();
+  session.turnId = "t1";
+
+  session.resetTurnWait();
+  session.onMessage(JSON.stringify({
+    id: 11,
+    method: "item/tool/call",
+    params: { tool: "exec_command", callId: "step1", arguments: {}, turnId: "t1" },
+  }));
+  await withTimeout(session.waitForBoundary(), 1000);
+  await session.continueWithOutputs([{ callId: "step1", output: "out1" }]);
+
+  session.onMessage(JSON.stringify({
+    id: 12,
+    method: "item/tool/call",
+    params: { tool: "exec_command", callId: "step2", arguments: {}, turnId: "t1" },
+  }));
+  await withTimeout(session.waitForBoundary(), 1000);
+  await session.continueWithOutputs([
+    { callId: "step1", output: "out1" },
+    { callId: "step2", output: "out2" },
+  ]);
+
+  session.onMessage(JSON.stringify({
+    method: "item/completed",
+    params: { turnId: "t1", item: { type: "agentMessage", text: "全部完成" } },
+  }));
+  session.onMessage(JSON.stringify({
+    method: "turn/completed",
+    params: { turn: { id: "t1" } },
+  }));
+  const first = await withTimeout(session.waitForBoundary(), 1000);
+  assert.equal(first.text, "全部完成");
+
+  // Retry of step2 carrying full history [step1, step2] must replay instead of throwing stale error
+  await session.continueWithOutputs([
+    { callId: "step1", output: "out1" },
+    { callId: "step2", output: "out2" },
+  ]);
+  const replayed = await withTimeout(session.waitForBoundary(), 1000);
+  assert.equal(replayed.text, "全部完成");
+  assert.equal(sent.filter(msg => msg.id === 11).length, 1);
+  assert.equal(sent.filter(msg => msg.id === 12).length, 1);
 });
