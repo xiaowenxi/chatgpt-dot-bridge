@@ -849,7 +849,10 @@ const server = createServer(async (req, res) => {
 
   const requestId = randomUUID();
   try {
-    const rawRoot = String(req.headers["x-orbit-root"] || "").trim();
+    const encodedRoot = String(req.headers["x-orbit-root-b64"] || "").trim();
+    const rawRoot = encodedRoot
+      ? Buffer.from(encodedRoot, "base64url").toString("utf8").trim()
+      : String(req.headers["x-orbit-root"] || "").trim();
     const requestRoot = rawRoot ? realpathSync(rawRoot) : defaultRoot;
     if (!statSync(requestRoot).isDirectory()) {
       sendJson(res, 400, { error: { message: `not a directory: ${requestRoot}` } });
