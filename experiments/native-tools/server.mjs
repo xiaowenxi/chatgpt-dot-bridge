@@ -371,11 +371,22 @@ function functionItem(call, status = "completed") {
   };
 }
 
+export function buildReasoningItem(id, parts = []) {
+  const summary = (Array.isArray(parts) ? parts : [])
+    .filter(part => typeof part === "string" && part.length > 0)
+    .map(text => ({ type: "summary_text", text }));
+  return {
+    id,
+    type: "reasoning",
+    summary,
+  };
+}
+
 function sseWrite(res, type, fields) {
   res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`);
 }
 
-function sendSseResponse(res, { responseId, text, calls, model }) {
+function sendSseResponse(res, { responseId, text, calls, reasoning = [], includeSummary = true, model }) {
   const output = [];
   let outputIndex = 0;
   const base = responseBase(responseId, model, "in_progress", []);
@@ -385,6 +396,34 @@ function sendSseResponse(res, { responseId, text, calls, model }) {
     Connection: "keep-alive",
   });
   sseWrite(res, "response.created", { response: base });
+
+  const reasoningParts = includeSummary && Array.isArray(reasoning)
+    ? reasoning.filter(part => typeof part === "string" && part.length > 0)
+    : [];
+  if (reasoningParts.length > 0) {
+    const item = buildReasoningItem(`rs_${randomUUID()}`, reasoningParts);
+    sseWrite(res, "response.output_item.added", {
+      output_index: outputIndex,
+      item: buildReasoningItem(item.id, []),
+    });
+    for (let summaryIndex = 0; summaryIndex < reasoningParts.length; summaryIndex++) {
+      const partText = reasoningParts[summaryIndex];
+      const summaryLocation = { item_id: item.id, output_index: outputIndex, summary_index: summaryIndex };
+      sseWrite(res, "response.reasoning_summary_part.added", {
+        ...summaryLocation,
+        part: { type: "summary_text", text: "" },
+      });
+      sseWrite(res, "response.reasoning_summary_text.delta", { ...summaryLocation, delta: partText });
+      sseWrite(res, "response.reasoning_summary_text.done", { ...summaryLocation, text: partText });
+      sseWrite(res, "response.reasoning_summary_part.done", {
+        ...summaryLocation,
+        part: { type: "summary_text", text: partText },
+      });
+    }
+    sseWrite(res, "response.output_item.done", { output_index: outputIndex, item });
+    output.push(item);
+    outputIndex++;
+  }
 
   if (text) {
     const item = messageItem(`msg_${randomUUID()}`, text);
@@ -445,8 +484,14 @@ function sendSseResponse(res, { responseId, text, calls, model }) {
   res.end();
 }
 
-function sendJsonResponse(res, { responseId, text, calls, model }) {
+function sendJsonResponse(res, { responseId, text, calls, reasoning = [], includeSummary = true, model }) {
   const output = [];
+  const reasoningParts = includeSummary && Array.isArray(reasoning)
+    ? reasoning.filter(part => typeof part === "string" && part.length > 0)
+    : [];
+  if (reasoningParts.length > 0) {
+    output.push(buildReasoningItem(`rs_${randomUUID()}`, reasoningParts));
+  }
   if (text) output.push(messageItem(`msg_${randomUUID()}`, text));
   for (const call of calls) output.push(functionItem(call));
   res.writeHead(200, { "Content-Type": "application/json" });
@@ -497,6 +542,7 @@ export class OrbitSession {
     this.boundary = null;
     this.boundaryDone = false;
     this.textBuffer = "";
+    this.reasoningSummary = [];
     this.turnDone = false;
     this.turnError = null;
     this.closed = false;
@@ -559,6 +605,7 @@ export class OrbitSession {
     this.boundaryDone = false;
     this.boundary = Promise.withResolvers();
     this.textBuffer = "";
+    this.reasoningSummary = [];
     this.turnDone = false;
     this.turnError = null;
   }
@@ -677,6 +724,32 @@ export class OrbitSession {
         && typeof params.item.text === "string") {
       if (this.turnId == null || params.turnId == null || params.turnId === this.turnId) {
         this.textBuffer = params.item.text;
+      }
+      return;
+    }
+    if (msg.method === "item/reasoning/summaryPartAdded") {
+      if (this.turnId == null || params.turnId == null || params.turnId === this.turnId) {
+        const idx = Number.isInteger(params.summaryIndex) && params.summaryIndex >= 0
+          ? params.summaryIndex
+          : 0;
+        if (this.reasoningSummary[idx] == null) this.reasoningSummary[idx] = "";
+      }
+      return;
+    }
+    if (msg.method === "item/reasoning/summaryTextDelta" && typeof params.delta === "string") {
+      if (this.turnId == null || params.turnId == null || params.turnId === this.turnId) {
+        const idx = Number.isInteger(params.summaryIndex) && params.summaryIndex >= 0
+          ? params.summaryIndex
+          : 0;
+        this.reasoningSummary[idx] = (this.reasoningSummary[idx] || "") + params.delta;
+      }
+      return;
+    }
+    if (msg.method === "item/completed" && params.item?.type === "reasoning"
+        && Array.isArray(params.item.summary) && params.item.summary.length > 0) {
+      if (this.turnId == null || params.turnId == null || params.turnId === this.turnId) {
+        const parts = params.item.summary.filter(part => typeof part === "string" && part.length > 0);
+        if (parts.length > 0) this.reasoningSummary = parts;
       }
       return;
     }
@@ -831,6 +904,7 @@ export class OrbitSession {
     return {
       text: this.textBuffer,
       calls,
+      reasoning: this.reasoningSummary.filter(part => typeof part === "string" && part.length > 0),
       done: this.turnDone,
     };
   }
@@ -1017,6 +1091,10 @@ function createSidecarServer() {
       }
 
       const boundary = await session.waitForBoundary();
+      session.reasoningSummary = [];
+      const includeSummary = body?.reasoning?.summary !== "none"
+        && String(req.headers["x-orbit-reasoning-summary"] || "").trim().toLowerCase() !== "off";
+      const reasoning = includeSummary ? boundary.reasoning : [];
       const responseId = `resp_${randomUUID()}`;
       statesByResponse.set(responseId, session);
       for (const call of boundary.calls) statesByCall.set(call.callId, { session, call });
@@ -1026,6 +1104,7 @@ function createSidecarServer() {
         mode,
         model: session.model,
         textChars: boundary.text.length,
+        reasoningParts: reasoning.length,
         toolCalls: boundary.calls.map(call => ({
           callId: call.callId,
           name: call.name,
@@ -1037,7 +1116,14 @@ function createSidecarServer() {
       if (boundary.done && boundary.calls.length === 0 && !boundary.text) {
         log("empty_final_answer", { requestId, mode, threadId: session.threadId, turnId: session.turnId });
       }
-      const payload = { responseId, text: boundary.text, calls: boundary.calls, model: session.model };
+      const payload = {
+        responseId,
+        text: boundary.text,
+        calls: boundary.calls,
+        reasoning,
+        includeSummary,
+        model: session.model,
+      };
       if (body.stream === true) sendSseResponse(res, payload);
       else sendJsonResponse(res, payload);
     } catch (error) {

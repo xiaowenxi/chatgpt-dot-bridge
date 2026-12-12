@@ -542,6 +542,20 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
             zh: "Chat/Anthropic 客户端不带 <cwd> 时，原生工具桥用插件专用空目录作为 Orbit 工作区；工具仍由客户端执行，此目录不是安全沙箱；关闭则保持原 400。",
           },
         },
+        {
+          key: "image_dot_fallback",
+          placement: "top",
+          default: false,
+          label: "Fall back to legacy aeon_child when direct image generation fails (uses Codex quota)",
+          labels: {
+            zh: "生图直连失败时回退旧通道（消耗 Codex 额度）",
+            en: "Fall back to legacy aeon_child when direct image generation fails (uses Codex quota)",
+          },
+          description: "When image route is auto and the direct Codex Images endpoint fails, fall back to legacy aeon_child (consumes Codex 5h/7d quota) instead of returning the direct error.",
+          descriptions: {
+            zh: "生图路由为 auto 且 Codex 直连生图接口失败时，回退旧通道 aeon_child（消耗 Codex 5h/7d 额度），而不是直接返回直连错误。",
+          },
+        },
       ],
       methods: [
         {
@@ -791,6 +805,7 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
                   serviceTier: headerTier ?? optionDefaultTier ?? storeDefaultTier,
                   backendModel,
                   imageRoute,
+                  allowAutoDotFallback: getBoolOption(magpie, "image_dot_fallback", false),
                 })
               } catch (err) {
                 if (signal?.aborted) throw err
