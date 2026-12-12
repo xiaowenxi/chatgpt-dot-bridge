@@ -29,6 +29,11 @@ import {
   readAccountRateLimits,
 } from "./lib/aeon-client.mjs"
 import { executeOrbitRequest, requestNeedsLegacy, resolveOrbitEffort, resolveOrbitMode } from "./lib/orbit-client.mjs"
+import { resolveOrbitToolsRoot } from "./lib/orbit-tools-bridge.mjs"
+import {
+  executeOrbitNativeResponse,
+  orbitNativeRequestInfo,
+} from "./lib/orbit-native-sidecar.mjs"
 import {
   buildModelsListResponse,
   buildProtocolErrorResponse,
@@ -57,6 +62,7 @@ function ensureLocalService(port) {
           silentOnBusy: true,
           retryOnBusy: true,
           releaseOnStdinEnd: Boolean(process.versions?.bun || process.env.MAGPIE_PLUGIN_HOST),
+          orbitToolsRoot: process.env.CHATGPT_DOT_ORBIT_ROOT,
         }),
       )
       .then((svc) => {
@@ -807,6 +813,20 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
             }
 
             const protocol = isResponses ? "responses" : isMessages ? "anthropic" : "chat"
+            const nativeInfo = isResponses ? orbitNativeRequestInfo(body) : { enabled: false }
+            if (isResponses && getOrbitMode(magpie) && nativeInfo.enabled) {
+              try {
+                const root = resolveOrbitToolsRoot(body, process.env.CHATGPT_DOT_ORBIT_ROOT)
+                return await executeOrbitNativeResponse({
+                  body,
+                  root,
+                  signal,
+                })
+              } catch (err) {
+                if (signal?.aborted) throw err
+                return buildProtocolErrorResponse(protocol, err)
+              }
+            }
             if (getOrbitMode(magpie) && !requestNeedsLegacy(protocol, body)) {
               try {
                 return await executeOrbitRequest({

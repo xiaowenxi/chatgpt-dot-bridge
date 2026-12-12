@@ -1,0 +1,979 @@
+#!/usr/bin/env node
+import { createServer } from "node:http";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { appendFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { parseArgs } from "node:util";
+import {
+  brotliDecompressSync, gunzipSync, inflateSync, zstdDecompressSync,
+} from "node:zlib";
+import WebSocket from "ws";
+import { readLocalCodexAuth } from "../../lib/auth.mjs";
+import {
+  ORBIT_WS_URL, buildOrbitHeaders, buildThreadStartParams,
+} from "../../lib/orbit-client.mjs";
+import {
+  CLOUD_BUILTIN_NAMESPACES, CLOUD_BUILTIN_TOOL_NAMES, LOCAL_TOOL_ALIAS_PREFIX,
+} from "../../lib/constants.mjs";
+
+const MODEL = "gpt-6.3-astra";
+const EFFORT = "medium";
+const DEFAULT_INSTRUCTIONS = "You are Codex. Use the provided tools to complete the user's task. Actually call tools instead of describing what you would do.";
+
+const usage = `Usage:
+  node experiments/native-tools/server.mjs --root DIR [--port N] [--log FILE]
+
+Experimental OpenAI Responses HTTP endpoint. Orbit tool calls are returned to the
+Codex client as function_call/custom_tool_call items, then resumed from the next
+HTTP request. Exactly one model is accepted: ${MODEL} (${EFFORT}).`;
+
+const { values } = parseArgs({
+  options: {
+    root: { type: "string" },
+    port: { type: "string", default: "14332" },
+    log: { type: "string" },
+    "collect-ms": { type: "string", default: "450" },
+    "only-tools": { type: "string" },
+    "router-threshold": { type: "string", default: "80" },
+    help: { type: "boolean", default: false },
+  },
+});
+if (values.help) {
+  process.stdout.write(`${usage}\n`);
+  process.exit(0);
+}
+if (!values.root) {
+  process.stderr.write("native-tools: --root is required\n");
+  process.exit(2);
+}
+const defaultRoot = realpathSync(resolve(values.root));
+if (!statSync(defaultRoot).isDirectory()) {
+  process.stderr.write(`native-tools: not a directory: ${defaultRoot}\n`);
+  process.exit(2);
+}
+const port = Number.parseInt(values.port, 10);
+if (!Number.isInteger(port) || port < 1 || port > 65535) {
+  process.stderr.write("native-tools: invalid port\n");
+  process.exit(2);
+}
+const collectMs = Math.max(0, Number.parseInt(values["collect-ms"], 10) || 0);
+const routerThreshold = Math.max(1, Number.parseInt(values["router-threshold"], 10) || 80);
+const onlyTools = new Set(
+  String(values["only-tools"] || "")
+    .split(",")
+    .map(name => name.trim())
+    .filter(Boolean),
+);
+const auth = readLocalCodexAuth();
+if (!auth?.accessToken) {
+  process.stderr.write("native-tools: no local Codex login\n");
+  process.exit(1);
+}
+const logPath = values.log ? resolve(values.log) : null;
+
+function log(event, fields = {}) {
+  const line = `${new Date().toISOString()} ${event} ${JSON.stringify(fields)}`;
+  process.stderr.write(`native-tools: ${line}\n`);
+  if (logPath) appendFileSync(logPath, `${line}\n`);
+}
+
+function clip(value, limit = 500) {
+  const text = String(value ?? "");
+  return text.length > limit ? `${text.slice(0, limit)}...(${text.length} chars)` : text;
+}
+
+function contentText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter(part => part && ["text", "input_text", "output_text"].includes(part.type))
+    .map(part => part.text ?? "")
+    .join("");
+}
+
+function contentImages(content) {
+  if (!Array.isArray(content)) return [];
+  const urls = [];
+  for (const part of content) {
+    if (!part || typeof part !== "object") continue;
+    if (part.type === "input_image" && typeof part.image_url === "string") urls.push(part.image_url);
+    if (part.type === "image" && typeof part.url === "string") urls.push(part.url);
+  }
+  return urls;
+}
+
+function collectInput(body) {
+  const texts = [];
+  const images = [];
+  const input = body?.input;
+  if (typeof input === "string") {
+    texts.push(input);
+  } else if (Array.isArray(input)) {
+    for (const item of input) {
+      if (!item || typeof item !== "object") continue;
+      if (["function_call_output", "custom_tool_call_output", "function_call", "custom_tool_call", "reasoning"].includes(item.type)) {
+        continue;
+      }
+      const text = contentText(item.content) || (typeof item.text === "string" ? item.text : "");
+      if (text.trim()) texts.push(text.trim());
+      images.push(...contentImages(item.content));
+      if (item.type === "input_text" && typeof item.text === "string" && item.text.trim()) texts.push(item.text.trim());
+      if (item.type === "input_image" && typeof item.image_url === "string") images.push(item.image_url);
+    }
+  }
+  return { text: texts.join("\n\n"), images: [...new Set(images)] };
+}
+
+function collectToolOutputs(body) {
+  const outputs = [];
+  if (!Array.isArray(body?.input)) return outputs;
+  for (const item of body.input) {
+    if (!item || typeof item !== "object") continue;
+    if (item.type === "function_call_output" || item.type === "custom_tool_call_output") {
+      outputs.push({
+        callId: String(item.call_id || ""),
+        kind: item.type === "custom_tool_call_output" ? "custom" : "function",
+        output: item.output ?? "",
+      });
+    }
+  }
+  return outputs;
+}
+
+function collectRawTools(body) {
+  const tools = Array.isArray(body?.tools) ? [...body.tools] : [];
+  if (Array.isArray(body?.input)) {
+    for (const item of body.input) {
+      if (item?.type === "additional_tools" && Array.isArray(item.tools)) tools.push(...item.tools);
+    }
+  }
+  return tools;
+}
+
+function normalizeTools(body) {
+  const specs = [];
+  const meta = new Map();
+  const unsupported = [];
+  const seen = new Set();
+
+  const parseOne = tool => {
+    if (!tool || typeof tool !== "object") return;
+    let name = "";
+    let description = "";
+    let schema = null;
+    let kind = "function";
+    if (tool.type === "function" && tool.function && typeof tool.function === "object") {
+      name = String(tool.function.name || "").trim();
+      description = String(tool.function.description || "");
+      schema = tool.function.parameters || tool.function.input_schema;
+    } else if (tool.type === "function" && typeof tool.name === "string") {
+      name = tool.name.trim();
+      description = String(tool.description || "");
+      schema = tool.parameters || tool.input_schema;
+    } else if (tool.type === "custom" && typeof tool.name === "string") {
+      name = tool.name.trim();
+      description = String(tool.description || "");
+      kind = "custom";
+      schema = { type: "object", properties: { input: { type: "string" } }, required: ["input"] };
+    } else if (typeof tool.name === "string" && (tool.parameters || tool.input_schema || !tool.type)) {
+      name = tool.name.trim();
+      description = String(tool.description || "");
+      schema = tool.parameters || tool.input_schema;
+    } else {
+      unsupported.push(tool.type || tool.name || "(anonymous)");
+      return;
+    }
+    if (!name) return null;
+    return {
+      kind,
+      name,
+      description,
+      schema: schema && typeof schema === "object" && !Array.isArray(schema)
+        ? schema
+        : { type: "object", properties: {} },
+    };
+  };
+
+  const add = tool => {
+    if (!tool || typeof tool !== "object") return;
+    if (tool.type === "namespace" && typeof tool.name === "string" && Array.isArray(tool.tools)) {
+      const originalNamespace = tool.name.trim();
+      if (!originalNamespace) return;
+      const wireNamespace = CLOUD_BUILTIN_NAMESPACES.has(originalNamespace)
+        ? `${LOCAL_TOOL_ALIAS_PREFIX}${originalNamespace}`
+        : originalNamespace;
+      if (seen.has(`ns:${wireNamespace}`)) return;
+      seen.add(`ns:${wireNamespace}`);
+      for (const child of tool.tools) {
+        const parsed = parseOne(child);
+        if (!parsed) continue;
+        const wireName = `${wireNamespace}__${parsed.name}`;
+        if (meta.has(wireName)) continue;
+        const childMeta = {
+          kind: parsed.kind,
+          name: parsed.name,
+          orbitName: wireName,
+          namespace: originalNamespace,
+          wireNamespace,
+          originalType: child.type || "function",
+        };
+        meta.set(wireName, childMeta);
+        specs.push({
+          type: "function",
+          name: wireName,
+          description: parsed.description,
+          inputSchema: parsed.schema,
+        });
+      }
+      meta.set(`ns:${wireNamespace}`, { namespaceSpec: true, namespace: originalNamespace });
+      return;
+    }
+    const parsed = parseOne(tool);
+    if (!parsed) return;
+    const wireName = CLOUD_BUILTIN_TOOL_NAMES.has(parsed.name)
+      ? `${LOCAL_TOOL_ALIAS_PREFIX}${parsed.name}`
+      : parsed.name;
+    if (seen.has(wireName)) return;
+    seen.add(wireName);
+    specs.push({
+      type: "function",
+      name: wireName,
+      description: parsed.description,
+      inputSchema: parsed.schema,
+    });
+    meta.set(wireName, {
+      kind: parsed.kind,
+      name: parsed.name,
+      orbitName: wireName,
+      namespace: "",
+      wireNamespace: "",
+      originalType: tool.type || "function",
+    });
+  };
+
+  for (const tool of collectRawTools(body)) add(tool);
+  if (onlyTools.size > 0) {
+    for (let index = specs.length - 1; index >= 0; index--) {
+      const spec = specs[index];
+      const toolMeta = meta.get(spec.name);
+      if (!onlyTools.has(spec.name)
+          && !onlyTools.has(toolMeta?.name)
+          && !onlyTools.has(toolMeta?.namespace)
+          && !onlyTools.has(toolMeta?.wireNamespace)) {
+        meta.delete(spec.name);
+        specs.splice(index, 1);
+      }
+    }
+  }
+  const hasMcpTools = specs.some(spec => spec.name.startsWith("mcp__"))
+    || collectRawTools(body).some(tool =>
+      tool?.type === "namespace" && String(tool.name || "").startsWith("mcp__"));
+  if (hasMcpTools && specs.length <= routerThreshold && !meta.has("mcp_call")) {
+    specs.push({
+      type: "function",
+      name: "mcp_call",
+      description: "Call one native Codex/MCP tool by namespace and tool name.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          input: {
+            type: "string",
+            description: 'JSON object: {"namespace":"mcp__...","tool":"name","arguments":{}}',
+          },
+        },
+        required: ["input"],
+        additionalProperties: false,
+      },
+    });
+    meta.set("mcp_call", { kind: "mcp_router", name: "mcp_call", namespace: "" });
+  }
+  if (specs.length > routerThreshold) {
+    const coreNames = new Set([
+      "local__exec_command",
+    ]);
+    const core = specs.filter(spec => coreNames.has(spec.name));
+    const catalog = new Map();
+    for (const item of meta.values()) {
+      if (!item.namespace || item.namespaceSpec) continue;
+      if (!catalog.has(item.namespace)) catalog.set(item.namespace, new Map());
+      catalog.get(item.namespace).set(item.name, item.orbitName);
+    }
+    const catalogText = [...catalog.entries()]
+      .map(([namespace, tools]) => `${namespace}: ${[...tools.keys()].join(", ")}`)
+      .join("\n");
+    const mcpCall = {
+      type: "function",
+      name: "mcp_call",
+      description: "Call one native Codex/MCP tool by namespace and tool name.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          input: {
+            type: "string",
+            description: 'JSON object: {"namespace":"mcp__...","tool":"_list_spaces","arguments":{}}',
+          },
+        },
+        required: ["input"],
+        additionalProperties: false,
+      },
+    };
+    const nextMeta = new Map();
+    for (const spec of core) {
+      const value = meta.get(spec.name);
+      if (value) nextMeta.set(spec.name, value);
+    }
+    nextMeta.set("mcp_call", { kind: "mcp_router", name: "mcp_call", namespace: "" });
+    return {
+      specs: [...core, mcpCall],
+      meta: nextMeta,
+      unsupported,
+      catalogText,
+      routerMode: true,
+    };
+  }
+  return { specs, meta, unsupported, catalogText: "", routerMode: false };
+}
+
+function toolOutputText(output) {
+  if (typeof output === "string") return output;
+  if (output == null) return "";
+  if (Array.isArray(output)) {
+    return output.map(part => {
+      if (typeof part === "string") return part;
+      if (part?.type === "input_text" || part?.type === "text" || part?.type === "output_text") return part.text ?? "";
+      if (part?.type === "input_image") return "[image output omitted]";
+      return JSON.stringify(part);
+    }).filter(Boolean).join("\n");
+  }
+  if (typeof output === "object") return JSON.stringify(output);
+  return String(output);
+}
+
+function orbitToolResult(output) {
+  const text = toolOutputText(output);
+  const contentItems = [{ type: "inputText", text: text || "(empty tool output)" }];
+  if (Array.isArray(output)) {
+    for (const part of output) {
+      const url = part?.type === "input_image" ? part.image_url : part?.type === "image" ? part.url : null;
+      if (typeof url === "string" && url) contentItems.push({ type: "inputImage", imageUrl: url });
+    }
+  }
+  return { contentItems, success: true };
+}
+
+function responseBase(id, model, status, output, text = "") {
+  return {
+    id,
+    object: "response",
+    created_at: Math.floor(Date.now() / 1000),
+    status,
+    model,
+    output,
+    output_text: text,
+    usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+  };
+}
+
+function messageItem(id, text, status = "completed") {
+  return {
+    type: "message",
+    id,
+    status,
+    role: "assistant",
+    content: status === "completed" ? [{ type: "output_text", text, annotations: [] }] : [],
+  };
+}
+
+function functionItem(call, status = "completed") {
+  return {
+    type: call.kind === "custom" ? "custom_tool_call" : "function_call",
+    id: call.itemId,
+    status,
+    call_id: call.callId,
+    name: call.name,
+    ...(call.namespace ? { namespace: call.namespace } : {}),
+    ...(call.kind === "custom" ? { input: call.argumentsJson } : { arguments: call.argumentsJson }),
+  };
+}
+
+function sseWrite(res, type, fields) {
+  res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`);
+}
+
+function sendSseResponse(res, { responseId, text, calls, model }) {
+  const output = [];
+  let outputIndex = 0;
+  const base = responseBase(responseId, model, "in_progress", []);
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache",
+    Connection: "keep-alive",
+  });
+  sseWrite(res, "response.created", { response: base });
+
+  if (text) {
+    const item = messageItem(`msg_${randomUUID()}`, text);
+    const location = { item_id: item.id, output_index: outputIndex, content_index: 0 };
+    sseWrite(res, "response.output_item.added", {
+      output_index: outputIndex,
+      item: messageItem(item.id, "", "in_progress"),
+    });
+    sseWrite(res, "response.content_part.added", {
+      ...location,
+      part: { type: "output_text", text: "", annotations: [] },
+    });
+    sseWrite(res, "response.output_text.delta", { ...location, delta: text });
+    sseWrite(res, "response.output_text.done", { ...location, text });
+    sseWrite(res, "response.content_part.done", {
+      ...location,
+      part: { type: "output_text", text, annotations: [] },
+    });
+    sseWrite(res, "response.output_item.done", { output_index: outputIndex, item });
+    output.push(item);
+    outputIndex++;
+  }
+
+  for (const call of calls) {
+    const item = functionItem(call);
+    const added = functionItem(call, "in_progress");
+    sseWrite(res, "response.output_item.added", { output_index: outputIndex, item: added });
+    if (call.kind === "custom") {
+      sseWrite(res, "response.custom_tool_call_input.delta", {
+        item_id: item.id,
+        output_index: outputIndex,
+        delta: call.argumentsJson,
+      });
+      sseWrite(res, "response.custom_tool_call_input.done", {
+        item_id: item.id,
+        output_index: outputIndex,
+        input: call.argumentsJson,
+      });
+    } else {
+      sseWrite(res, "response.function_call_arguments.delta", {
+        item_id: item.id,
+        output_index: outputIndex,
+        delta: call.argumentsJson,
+      });
+      sseWrite(res, "response.function_call_arguments.done", {
+        item_id: item.id,
+        output_index: outputIndex,
+        arguments: call.argumentsJson,
+      });
+    }
+    sseWrite(res, "response.output_item.done", { output_index: outputIndex, item });
+    output.push(item);
+    outputIndex++;
+  }
+
+  const completed = responseBase(responseId, model, "completed", output, text);
+  sseWrite(res, "response.completed", { response: completed });
+  res.end();
+}
+
+function sendJsonResponse(res, { responseId, text, calls, model }) {
+  const output = [];
+  if (text) output.push(messageItem(`msg_${randomUUID()}`, text));
+  for (const call of calls) output.push(functionItem(call));
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(responseBase(responseId, model, "completed", output, text)));
+}
+
+class OrbitSession {
+  constructor({ specs, meta, instructions, requestId, root, catalogText = "", routerMode = false }) {
+    this.specs = specs;
+    this.meta = meta;
+    this.instructions = instructions || DEFAULT_INSTRUCTIONS;
+    this.instructions += [
+      "",
+      "",
+      "## Local execution tools",
+      "The executable local tools are registered with the `local__` prefix.",
+      "Call `local__exec_command` for shell commands, never the unprefixed `exec_command`; the unprefixed cloud tool has no execution environment.",
+      "Call `local__apply_patch`, `local__write_stdin`, and `local__view_image` when those tools are present.",
+    ].join("\n");
+    if (routerMode && catalogText) {
+      this.instructions += [
+        "",
+        "",
+        "## MCP routing",
+        "MCP and collaboration tools are not registered individually. Call `mcp_call` with {namespace, tool, arguments}.",
+        "The Codex client executes the resulting native tool call. Use the exact names below:",
+        catalogText,
+      ].join("\n");
+    }
+    this.routerMode = routerMode;
+    this.requestId = requestId;
+    this.root = root;
+    this.ws = null;
+    this.pendingRpc = new Map();
+    this.seq = 0;
+    this.threadId = null;
+    this.turnId = null;
+    this.pendingCalls = new Map();
+    this.boundary = null;
+    this.boundaryDone = false;
+    this.textBuffer = "";
+    this.turnDone = false;
+    this.turnError = null;
+    this.closed = false;
+  }
+
+  async connect() {
+    if (this.ws?.readyState === WebSocket.OPEN) return;
+    const ws = new WebSocket(ORBIT_WS_URL, { headers: buildOrbitHeaders(auth) });
+    this.ws = ws;
+    ws.on("unexpected-response", (_request, response) => {
+      this.fail(new Error(`Orbit HTTP ${response.statusCode}`));
+    });
+    ws.on("error", error => this.fail(error));
+    ws.on("close", (code, reason) => {
+      if (!this.closed) this.fail(new Error(`Orbit socket closed ${code} ${reason?.toString?.() ?? ""}`));
+    });
+    ws.on("message", raw => this.onMessage(raw));
+    await once(ws, "open");
+    await this.rpc("initialize", {
+      clientInfo: { name: "codex-desktop", title: "Codex Desktop", version: "0.175.0" },
+      capabilities: { experimentalApi: true, requestAttestation: false },
+    });
+  }
+
+  rpc(method, params, timeoutMs = 40000) {
+    const id = ++this.seq;
+    const promise = Promise.withResolvers();
+    const timer = setTimeout(() => promise.reject(new Error(`${method} timed out`)), timeoutMs);
+    this.pendingRpc.set(id, { ...promise, timer, method });
+    this.ws.send(JSON.stringify({ id, method, params }), error => {
+      if (error) promise.reject(error);
+    });
+    return promise.promise.finally(() => {
+      clearTimeout(timer);
+      this.pendingRpc.delete(id);
+    });
+  }
+
+  fail(error) {
+    if (this.closed) return;
+    this.closed = true;
+    for (const pending of this.pendingRpc.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    this.pendingRpc.clear();
+    this.turnError = error;
+    this.turnDone = true;
+    this.signalBoundary();
+  }
+
+  signalBoundary() {
+    if (this.boundaryDone) return;
+    this.boundaryDone = true;
+    this.boundary?.resolve();
+  }
+
+  resetTurnWait() {
+    this.boundaryDone = false;
+    this.boundary = Promise.withResolvers();
+    this.textBuffer = "";
+    this.turnDone = false;
+    this.turnError = null;
+  }
+
+  onMessage(raw) {
+    let msg;
+    try {
+      msg = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== "object") return;
+    if (msg.id != null && msg.method == null && this.pendingRpc.has(msg.id)) {
+      const pending = this.pendingRpc.get(msg.id);
+      this.pendingRpc.delete(msg.id);
+      clearTimeout(pending.timer);
+      if (msg.error != null) pending.reject(new Error(`${pending.method}: ${JSON.stringify(msg.error)}`));
+      else pending.resolve(msg.result);
+      return;
+    }
+    const params = msg.params ?? {};
+    if (msg.method === "item/tool/call") {
+      let args = params.arguments ?? {};
+      if (typeof args === "string") {
+        try {
+          args = JSON.parse(args);
+        } catch {
+          args = { input: args };
+        }
+      }
+      const wireNamespace = String(params.namespace || "");
+      const metaKey = wireNamespace ? `${wireNamespace}::${params.tool}` : String(params.tool);
+      const toolMeta = this.meta.get(metaKey)
+        || this.meta.get(String(params.tool))
+        || { kind: "function", name: params.tool };
+      let targetName = toolMeta.name || params.tool;
+      let targetNamespace = toolMeta.namespace || "";
+      let targetKind = toolMeta.kind;
+      let targetArgs = args;
+      let targetArgsJson = typeof params.arguments === "string"
+        ? params.arguments
+        : JSON.stringify(args);
+      if (toolMeta.kind === "mcp_router") {
+        let route = args;
+        if (typeof args?.input === "string") {
+          try {
+            route = JSON.parse(args.input);
+          } catch {
+            route = null;
+          }
+        }
+        const routeError = !route || typeof route !== "object"
+          ? "mcp_call input must be a JSON object"
+          : !String(route.tool || "").trim() || !String(route.namespace || "").trim()
+            ? "mcp_call requires namespace and tool"
+            : "";
+        if (routeError) {
+          log("mcp_router_error", { requestId: this.requestId, error: routeError });
+          if (this.ws?.readyState === WebSocket.OPEN) {
+            this.ws.send(JSON.stringify({
+              id: msg.id,
+              result: { errorMessage: routeError, success: false },
+            }));
+          }
+          return;
+        }
+        targetName = String(route.tool).trim();
+        targetNamespace = String(route.namespace).trim();
+        targetKind = "function";
+        targetArgs = route.arguments && typeof route.arguments === "object" ? route.arguments : {};
+        targetArgsJson = JSON.stringify(targetArgs);
+      }
+      const call = {
+        rpcId: msg.id,
+        orbitCallId: params.callId ?? null,
+        callId: params.callId || `call_${randomUUID()}`,
+        itemId: `fc_${randomUUID()}`,
+        name: targetName,
+        orbitName: params.tool,
+        namespace: targetNamespace,
+        kind: targetKind,
+        arguments: targetArgs,
+        argumentsJson: targetArgsJson,
+        meta: toolMeta,
+      };
+      this.pendingCalls.set(call.callId, call);
+      statesByCall.set(call.callId, { session: this, call });
+      log("orbit_tool_call", {
+        requestId: this.requestId,
+        threadId: this.threadId,
+        turnId: params.turnId ?? this.turnId,
+        callId: call.callId,
+        name: call.name,
+        namespace: call.namespace || "",
+        orbitName: call.orbitName,
+        kind: call.kind,
+        argsChars: call.argumentsJson.length,
+      });
+      this.signalBoundary();
+      return;
+    }
+    if (msg.method === "item/agentMessage/delta" && typeof params.delta === "string") {
+      if (this.turnId == null || params.turnId == null || params.turnId === this.turnId) {
+        this.textBuffer += params.delta;
+      }
+      return;
+    }
+    if (msg.method === "item/completed" && params.item?.type === "agentMessage"
+        && typeof params.item.text === "string") {
+      if (this.turnId == null || params.turnId == null || params.turnId === this.turnId) {
+        this.textBuffer = params.item.text;
+      }
+      return;
+    }
+    if (msg.method === "turn/completed") {
+      const id = params.turn?.id;
+      if (id == null || this.turnId == null || id === this.turnId) {
+        this.turnDone = true;
+        this.turnError = params.turn?.error ? new Error(JSON.stringify(params.turn.error)) : null;
+        this.signalBoundary();
+      }
+      return;
+    }
+    if (msg.method === "error") {
+      log("orbit_error_event", { requestId: this.requestId, params: clip(JSON.stringify(params), 1000) });
+    }
+  }
+
+  async start({ prompt, images }) {
+    await this.connect();
+    const start = await this.rpc("thread/start", {
+      ...buildThreadStartParams(MODEL, EFFORT),
+      cwd: this.root,
+      sandbox: "danger-full-access",
+      runtime_workspace_roots: [this.root],
+      dynamicTools: this.specs,
+      developerInstructions: this.instructions,
+    });
+    this.threadId = start?.thread?.id;
+    if (!this.threadId) throw new Error("thread/start returned no thread id");
+    log("orbit_thread", {
+      requestId: this.requestId,
+      threadId: this.threadId,
+      model: MODEL,
+      effort: EFFORT,
+      root: this.root,
+      tools: this.specs.length,
+    });
+    await this.addMessage({ prompt, images });
+  }
+
+  async addMessage({ prompt, images }) {
+    this.resetTurnWait();
+    const admission = await this.rpc("turn/addUserMessage", {
+      threadId: this.threadId,
+      clientUserMessageId: randomUUID(),
+      messageThreadId: randomUUID(),
+      model: MODEL,
+      effort: EFFORT,
+      summary: "auto",
+      input: [
+        { type: "text", text: prompt || "继续。" },
+        ...images.map(url => ({ type: "image", url })),
+      ],
+    });
+    this.turnId = admission?.turn?.id ?? null;
+    log("orbit_turn", { requestId: this.requestId, threadId: this.threadId, turnId: this.turnId, images: images.length });
+  }
+
+  async continueWithOutputs(outputs) {
+    this.resetTurnWait();
+    const responded = [];
+    for (const output of outputs) {
+      const entry = statesByCall.get(output.callId);
+      if (!entry || entry.session !== this) continue;
+      const call = entry.call;
+      if (!call.rpcId) throw new Error(`tool call has no RPC id: ${output.callId}`);
+      if (this.ws?.readyState !== WebSocket.OPEN) throw new Error("Orbit socket is not open");
+      this.ws.send(JSON.stringify({ id: call.rpcId, result: orbitToolResult(output.output) }));
+      this.pendingCalls.delete(call.callId);
+      responded.push({ callId: call.callId, name: call.name });
+    }
+    log("tool_outputs_forwarded", { requestId: this.requestId, outputs: responded });
+    if (responded.length === 0) throw new Error("no matching pending tool call");
+  }
+
+  async waitForBoundary() {
+    await Promise.race([
+      this.boundary.promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("Orbit response timed out")), 240000)),
+    ]);
+    if (!this.turnDone && this.pendingCalls.size > 0 && collectMs > 0) {
+      await new Promise(resolveWait => setTimeout(resolveWait, collectMs));
+    }
+    if (this.turnError) throw this.turnError;
+    return {
+      text: this.textBuffer,
+      calls: [...this.pendingCalls.values()],
+      done: this.turnDone,
+    };
+  }
+
+  close() {
+    this.closed = true;
+    try {
+      this.ws?.close();
+    } catch {}
+  }
+}
+
+const statesByResponse = new Map();
+const statesByCall = new Map();
+const sessions = new Set();
+
+function findSession(body, outputs) {
+  const prev = typeof body?.previous_response_id === "string" ? body.previous_response_id.trim() : "";
+  if (prev && statesByResponse.has(prev)) return statesByResponse.get(prev);
+  for (const output of outputs) {
+    const entry = statesByCall.get(output.callId);
+    if (entry) return entry.session;
+  }
+  return null;
+}
+
+function readBody(req) {
+  return new Promise((resolveBody, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", chunk => {
+      size += chunk.length;
+      if (size > 16 * 1024 * 1024) {
+        reject(new Error("request body exceeds 16 MB"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      let body = Buffer.concat(chunks);
+      const encoding = String(req.headers["content-encoding"] || "").toLowerCase();
+      try {
+        if (encoding === "zstd") body = zstdDecompressSync(body);
+        else if (encoding === "gzip") body = gunzipSync(body);
+        else if (encoding === "deflate") body = inflateSync(body);
+        else if (encoding === "br") body = brotliDecompressSync(body);
+      } catch (error) {
+        reject(new Error(`cannot decode ${encoding} body: ${error.message}`));
+        return;
+      }
+      resolveBody(body.toString("utf8"));
+    });
+    req.on("error", reject);
+  });
+}
+
+function sendJson(res, status, body) {
+  const text = JSON.stringify(body);
+  res.writeHead(status, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(text) });
+  res.end(text);
+}
+
+const server = createServer(async (req, res) => {
+  const pathname = new URL(req.url, "http://127.0.0.1").pathname;
+  if (req.method === "GET" && pathname === "/health") {
+    sendJson(res, 200, { ok: true, model: MODEL, effort: EFFORT, root: defaultRoot, sessions: sessions.size });
+    return;
+  }
+  if (req.method !== "POST" || !/\/(v1\/)?responses\/?$/.test(pathname)) {
+    sendJson(res, 404, { error: { message: "not found" } });
+    return;
+  }
+
+  const requestId = randomUUID();
+  try {
+    const rawRoot = String(req.headers["x-orbit-root"] || "").trim();
+    const requestRoot = rawRoot ? realpathSync(rawRoot) : defaultRoot;
+    if (!statSync(requestRoot).isDirectory()) {
+      sendJson(res, 400, { error: { message: `not a directory: ${requestRoot}` } });
+      return;
+    }
+    const raw = await readBody(req);
+    let body;
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      sendJson(res, 400, { error: { message: "invalid JSON" } });
+      return;
+    }
+    const model = String(body.model || "").split("/").pop();
+    if (model !== MODEL) {
+      sendJson(res, 400, { error: { message: `only ${MODEL} is accepted, got ${model || "(empty)"}` } });
+      return;
+    }
+
+    const outputs = collectToolOutputs(body);
+    const input = collectInput(body);
+    const existing = findSession(body, outputs);
+    let session = existing;
+    let mode = "new";
+    if (session && outputs.length > 0) {
+      mode = "continue_tools";
+    } else if (session) {
+      mode = "continue_user";
+    }
+
+    if (!session) {
+      const normalized = normalizeTools(body);
+      session = new OrbitSession({
+        specs: normalized.specs,
+        meta: normalized.meta,
+        instructions: typeof body.instructions === "string" ? body.instructions : "",
+        requestId,
+        root: requestRoot,
+        catalogText: normalized.catalogText,
+        routerMode: normalized.routerMode,
+      });
+      sessions.add(session);
+      log("http_request", {
+        requestId,
+        mode,
+        model,
+        root: requestRoot,
+        stream: body.stream === true,
+        previousResponseId: body.previous_response_id ?? null,
+        tools: normalized.specs.length,
+        routerMode: normalized.routerMode,
+        catalogChars: normalized.catalogText.length,
+        toolNames: normalized.specs.map(spec => spec.name),
+        toolTypes: collectRawTools(body).map(tool => tool?.type || "none"),
+        unsupportedTools: normalized.unsupported,
+        images: input.images.length,
+        promptChars: input.text.length,
+        instructionsChars: typeof body.instructions === "string" ? body.instructions.length : 0,
+        outputCalls: outputs.map(output => output.callId),
+      });
+      if (process.env.NATIVE_TOOLS_DUMP_DIR) {
+        writeFileSync(
+          resolve(process.env.NATIVE_TOOLS_DUMP_DIR, `${requestId}.json`),
+          JSON.stringify(body, null, 2),
+        );
+      }
+      await session.start({ prompt: input.text, images: input.images });
+    } else {
+      log("http_request", {
+        requestId,
+        mode,
+        model,
+        stream: body.stream === true,
+        previousResponseId: body.previous_response_id ?? null,
+        images: input.images.length,
+        promptChars: input.text.length,
+        outputCalls: outputs.map(output => output.callId),
+      });
+      if (outputs.length > 0) {
+        await session.continueWithOutputs(outputs);
+      } else {
+        await session.addMessage({ prompt: input.text, images: input.images });
+      }
+    }
+
+    const boundary = await session.waitForBoundary();
+    const responseId = `resp_${randomUUID()}`;
+    statesByResponse.set(responseId, session);
+    for (const call of boundary.calls) statesByCall.set(call.callId, { session, call });
+    log("http_response", {
+      requestId,
+      responseId,
+      mode,
+      textChars: boundary.text.length,
+      toolCalls: boundary.calls.map(call => ({
+        callId: call.callId,
+        name: call.name,
+        namespace: call.namespace || "",
+        kind: call.kind,
+      })),
+      done: boundary.done,
+    });
+    const payload = { responseId, text: boundary.text, calls: boundary.calls, model: MODEL };
+    if (body.stream === true) sendSseResponse(res, payload);
+    else sendJsonResponse(res, payload);
+  } catch (error) {
+    log("request_error", { requestId, error: clip(error?.message || String(error), 1000) });
+    if (!res.headersSent) sendJson(res, 500, { error: { message: error?.message || String(error) } });
+    else res.end();
+  }
+});
+
+server.on("upgrade", (_req, socket) => {
+  socket.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+  socket.destroy();
+});
+
+server.listen(port, "127.0.0.1", () => {
+  log("listening", { port, root: defaultRoot, model: MODEL, effort: EFFORT, collectMs, logPath });
+});
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, () => {
+    for (const session of sessions) session.close();
+    server.close(() => process.exit(0));
+  });
+}

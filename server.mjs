@@ -4,6 +4,12 @@ import path from "node:path"
 import crypto from "node:crypto"
 import { fileURLToPath } from "node:url"
 import {
+  brotliDecompressSync,
+  gunzipSync,
+  inflateSync,
+  zstdDecompressSync,
+} from "node:zlib"
+import {
   DEFAULT_IMAGE_MODELS,
   DEFAULT_LOCAL_HOST,
   DEFAULT_LOCAL_PORT,
@@ -30,6 +36,11 @@ import {
   readAccountRateLimits,
 } from "./lib/aeon-client.mjs"
 import { executeOrbitRequest, getOrbitStats, requestNeedsLegacy, resolveOrbitEffort, resolveOrbitMode } from "./lib/orbit-client.mjs"
+import { resolveOrbitToolsRoot } from "./lib/orbit-tools-bridge.mjs"
+import {
+  executeOrbitNativeResponse,
+  orbitNativeRequestInfo,
+} from "./lib/orbit-native-sidecar.mjs"
 import {
   buildModelsListResponse,
   classifyProtocolError,
@@ -73,7 +84,12 @@ function readReqBodyBuffer(req, maxBytes = 64 * 1024 * 1024) {
 }
 
 async function readReqBody(req, maxBytes = 10 * 1024 * 1024) {
-  const buf = await readReqBodyBuffer(req, maxBytes)
+  let buf = await readReqBodyBuffer(req, maxBytes)
+  const encoding = String(req.headers["content-encoding"] || "").toLowerCase()
+  if (encoding === "zstd") buf = zstdDecompressSync(buf)
+  else if (encoding === "gzip") buf = gunzipSync(buf)
+  else if (encoding === "deflate") buf = inflateSync(buf)
+  else if (encoding === "br") buf = brotliDecompressSync(buf)
   return buf.toString("utf8")
 }
 
@@ -203,6 +219,7 @@ export function createDotGateway({
   orbitMode,
   orbitEffort,
   orbitClient,
+  orbitToolsRoot = process.env.CHATGPT_DOT_ORBIT_ROOT,
 } = {}) {
   const store = new StateStore(statePath, port)
   const uiToken = crypto.randomBytes(16).toString("hex")
@@ -850,6 +867,17 @@ export function createDotGateway({
         else parsed = parseChatRequest(body, defaults)
 
         const proto = pathname.endsWith("/responses") ? "responses" : pathname.endsWith("/messages") ? "anthropic" : "chat"
+        const nativeInfo = proto === "responses" ? orbitNativeRequestInfo(body) : { enabled: false }
+        if (proto === "responses" && orbitOn && nativeInfo.enabled) {
+          const root = resolveOrbitToolsRoot(body, orbitToolsRoot)
+          const orbitRes = await executeOrbitNativeResponse({
+            body,
+            root,
+            signal: reqCtl.signal,
+          })
+          await pipeWebResponse(orbitRes, res, req)
+          return
+        }
         if (orbitOn && !requestNeedsLegacy(proto, body)) {
           const orbitRes = await executeOrbitRequest({
             protocol: proto, body, cred, client: orbitClient, signal: reqCtl.signal,
@@ -923,6 +951,7 @@ export async function startServer({
   busyRetries,
   busyRetryDelayMs,
   releaseOnStdinEnd = false,
+  orbitToolsRoot,
 } = {}) {
   const actualPort = Number.isInteger(port) && port >= 0 && port < 65536 ? port : DEFAULT_LOCAL_PORT
   const initAttempts =
@@ -932,7 +961,7 @@ export async function startServer({
 
   const tryBindFresh = () =>
     new Promise((resolve, reject) => {
-      const candidate = createDotGateway({ port: actualPort, host, statePath })
+      const candidate = createDotGateway({ port: actualPort, host, statePath, orbitToolsRoot })
       const onError = (err) => {
         candidate.server.off("listening", onListening)
         try {
@@ -965,7 +994,7 @@ export async function startServer({
           continue
         }
         reused = true
-        gw = createDotGateway({ port: actualPort, host, statePath })
+        gw = createDotGateway({ port: actualPort, host, statePath, orbitToolsRoot })
         break
       }
       throw err
