@@ -33,14 +33,15 @@ magpie plugin login codex-aeon
 
 - 原路径：`codex-cloud-backend.chatgpt.com/grpc` + `aeon_child` 线程，计入 Codex 5h/7d 额度。
 - Orbit 路径：`wss://codex-cloud-backend.chatgpt.com/` 的 app-server JSON-RPC，`thread/start` 带 `serviceName=orbit_cca_desktop`、`threadStartKind=aeon`、`mode=durable`、`aeon_kind=orbit`。2026-12-10 实测调用前后 Codex 5h/7d 读数不变。
-- 只处理纯文本对话（Chat Completions / Responses / Anthropic Messages，含流式）。请求带 `tools` 或图片、文件时，自动回退到原 `aeon_child` 路径，仍然计入 Codex 额度。
+- 纯文本对话（Chat / Responses / Anthropic，含流式）直接走 Orbit；Responses 协议下 9 个 Dot 模型（`gpt-6.3-astra`、`gpt-6.2-sol`、`gpt-6.2-astra` 等）带 `tools` 或图片输入时走本地 Orbit 原生工具桥（`127.0.0.1:14332`，可用 `CHATGPT_DOT_ORBIT_NATIVE_PORT` 改端口），同样不消耗 Codex 额度。
+- 默认关闭 `orbit_legacy_fallback` 与 `image_dot_fallback`，避免不支持的请求或生图直连失败时静默回退到 `aeon_child` 消耗 Codex 额度；确需回退可在插件选项中手动开启。
 - Orbit 模式下 Magpie 额度面板不再显示 Codex 5h/7d；本地网关 `GET /v1/dot/usage` 只返回 Orbit 调用次数和最近状态。
 - 切换：在 Magpie 插件选项里关掉 `orbit_mode`，或设环境变量 `CHATGPT_DOT_ORBIT_MODE=0`。
 - 风险：这是非官方接口，Codex 桌面端升级后可能失效；存在账号风控风险，自行承担。Orbit 池自己的上限、并发上限尚未测过。
 
 ## English: Orbit mode
 
-`orbit_mode` (default on in this fork) sends text-only requests over the Codex Desktop app-server WebSocket with an Orbit thread, which in our tests did not move the Codex 5h/7d meters. Requests with tools, images or files fall back to the original `aeon_child` path. Unofficial and may break with any desktop update.
+`orbit_mode` (default on in this fork) sends text requests over the Codex Desktop app-server WebSocket with an Orbit thread, and routes Responses requests with tools or image inputs across all 9 Dot models through the local Orbit native tool sidecar (`127.0.0.1:14332`, configurable via `CHATGPT_DOT_ORBIT_NATIVE_PORT`), without moving the Codex 5h/7d meters. Silent fallback to `aeon_child` is disabled by default (`orbit_legacy_fallback` and `image_dot_fallback` default to `false`). Unofficial and may break with any desktop update.
 
 ## 安全
 

@@ -9,7 +9,7 @@ import { DEFAULT_MODELS, ORBIT_NATIVE_MODELS, RPC_METHODS } from "../lib/constan
 import { ORBIT_NATIVE_MODEL, orbitNativeRequestInfo } from "../lib/orbit-native-sidecar.mjs"
 import { createDotGateway } from "../server.mjs"
 import { CodexAeonPlugin } from "../index.mjs"
-import { collectInput, findSession } from "../experiments/native-tools/server.mjs"
+import { collectInput, findSession } from "../lib/orbit-native-server.mjs"
 
 function makeFakeJwt() {
   const encode = (v) => Buffer.from(JSON.stringify(v)).toString("base64url")

@@ -1,5 +1,7 @@
 # Responses 原生工具续接实验
 
+> **注（v0.3.0）**：本实验的 `server.mjs` 已正式迁入 `lib/orbit-native-server.mjs`，由 `lib/orbit-native-sidecar.mjs` 管理启动、端口配置与空闲会话清理；详细说明见 `docs/orbit-native-bridge.md`。下文保留最初实验记录。
+
 ## 目的
 
 验证 Codex 的 `exec_command`、MCP 工具和图片输入可以由 Orbit

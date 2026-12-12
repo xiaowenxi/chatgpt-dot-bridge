@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { buildReasoningItem } from "../experiments/native-tools/server.mjs"
+import { buildReasoningItem } from "../lib/orbit-native-server.mjs"
 import { executeImageGenerationRequest } from "../lib/translator.mjs"
 
 test("buildReasoningItem builds OpenAI reasoning item and filters empty parts", () => {

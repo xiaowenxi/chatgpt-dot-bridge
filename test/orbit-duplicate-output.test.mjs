@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { OrbitSession } from "../experiments/native-tools/server.mjs";
+import { OrbitSession } from "../lib/orbit-native-server.mjs";
 
 function createSession() {
   const sent = [];

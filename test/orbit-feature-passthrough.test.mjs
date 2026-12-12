@@ -6,7 +6,7 @@ import {
   buildThreadStartParams,
   getSharedOrbitClient,
 } from "../lib/orbit-client.mjs";
-import { resolveEffort } from "../experiments/native-tools/server.mjs";
+import { resolveEffort } from "../lib/orbit-native-server.mjs";
 
 test("applyOrbitTurnOptions adds valid serviceTier and model_context_window without mutating base params", () => {
   const base = buildThreadStartParams("gpt-6.2-astra", "max");
