@@ -12,7 +12,8 @@ import {
 import WebSocket from "ws";
 import { readLocalCodexAuth } from "../../lib/auth.mjs";
 import {
-  ORBIT_WS_URL, buildOrbitHeaders, buildThreadStartParams,
+  ORBIT_WS_URL, applyOrbitTurnOptions, buildOrbitHeaders, buildThreadStartParams,
+  normalizeOrbitContextWindow, normalizeOrbitServiceTier,
 } from "../../lib/orbit-client.mjs";
 import {
   CLOUD_BUILTIN_NAMESPACES, CLOUD_BUILTIN_TOOL_NAMES, LOCAL_TOOL_ALIAS_PREFIX, ORBIT_NATIVE_MODELS,
@@ -36,9 +37,13 @@ let onlyTools = new Set();
 let auth = null;
 let logPath = null;
 
-export function resolveEffort(body) {
-  const effort = body?.reasoning?.effort;
-  return VALID_EFFORTS.has(effort) ? effort : "medium";
+export function resolveEffort(body, headerEffort) {
+  const bodyEffort = typeof body?.reasoning?.effort === "string"
+    ? body.reasoning.effort.trim().toLowerCase()
+    : "";
+  if (VALID_EFFORTS.has(bodyEffort)) return bodyEffort;
+  const fallbackEffort = typeof headerEffort === "string" ? headerEffort.trim().toLowerCase() : "";
+  return VALID_EFFORTS.has(fallbackEffort) ? fallbackEffort : "medium";
 }
 
 function log(event, fields = {}) {
@@ -449,11 +454,16 @@ function sendJsonResponse(res, { responseId, text, calls, model }) {
 }
 
 export class OrbitSession {
-  constructor({ specs, meta, instructions, requestId, root, model, effort = "medium", catalogText = "", routerMode = false }) {
+  constructor({
+    specs, meta, instructions, requestId, root, model, effort = "medium",
+    serviceTier = null, contextWindow = null, catalogText = "", routerMode = false,
+  }) {
     this.specs = specs;
     this.meta = meta;
     this.model = model;
     this.effort = effort;
+    this.serviceTier = normalizeOrbitServiceTier(serviceTier);
+    this.contextWindow = normalizeOrbitContextWindow(contextWindow);
     this.instructions = instructions || DEFAULT_INSTRUCTIONS;
     this.instructions += [
       "",
@@ -686,14 +696,18 @@ export class OrbitSession {
 
   async start({ prompt, images }) {
     await this.connect();
-    const start = await this.rpc("thread/start", {
+    const startParams = applyOrbitTurnOptions({
       ...buildThreadStartParams(this.model, this.effort),
       cwd: this.root,
       sandbox: "danger-full-access",
       runtime_workspace_roots: [this.root],
       dynamicTools: this.specs,
       developerInstructions: this.instructions,
+    }, {
+      serviceTier: this.serviceTier,
+      contextWindow: this.contextWindow,
     });
+    const start = await this.rpc("thread/start", startParams);
     this.threadId = start?.thread?.id;
     if (!this.threadId) throw new Error("thread/start returned no thread id");
     log("orbit_thread", {
@@ -701,6 +715,8 @@ export class OrbitSession {
       threadId: this.threadId,
       model: this.model,
       effort: this.effort,
+      serviceTier: this.serviceTier,
+      contextWindow: this.contextWindow,
       root: this.root,
       tools: this.specs.length,
     });
@@ -716,6 +732,7 @@ export class OrbitSession {
       model: this.model,
       effort: this.effort,
       summary: "auto",
+      ...(this.serviceTier ? { serviceTier: this.serviceTier } : {}),
       input: [
         { type: "text", text: prompt || "继续。" },
         ...images.map(url => ({ type: "image", url })),
@@ -921,7 +938,9 @@ function createSidecarServer() {
         });
         return;
       }
-      const effort = resolveEffort(body);
+      const effort = resolveEffort(body, req.headers["x-orbit-effort"]);
+      const serviceTier = normalizeOrbitServiceTier(req.headers["x-orbit-service-tier"]);
+      const contextWindow = normalizeOrbitContextWindow(req.headers["x-orbit-context-window"]);
 
       const outputs = collectToolOutputs(body);
       const input = collectInput(body);
@@ -944,6 +963,8 @@ function createSidecarServer() {
           root: requestRoot,
           model,
           effort,
+          serviceTier,
+          contextWindow,
           catalogText: normalized.catalogText,
           routerMode: normalized.routerMode,
         });
@@ -953,6 +974,8 @@ function createSidecarServer() {
           mode,
           model,
           effort,
+          serviceTier,
+          contextWindow,
           root: requestRoot,
           stream: body.stream === true,
           previousResponseId: body.previous_response_id ?? null,

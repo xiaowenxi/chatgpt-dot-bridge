@@ -860,6 +860,11 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
                     body,
                     root,
                     signal,
+                    orbitOptions: {
+                      serviceTier: parsed.serviceTier,
+                      contextWindow: parsed.modelContextWindow,
+                      effort: parsed.effort,
+                    },
                   })
                 } catch (err) {
                   if (signal?.aborted) throw err
@@ -870,7 +875,9 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
                 try {
                   return await executeOrbitRequest({
                     protocol, body, cred: liveCred, signal,
-                    effort: getOrbitEffort(magpie),
+                    effort: parsed.effort || getOrbitEffort(magpie),
+                    serviceTier: parsed.serviceTier,
+                    contextWindow: parsed.modelContextWindow,
                     onComplete({ model }) {
                       // Orbit does not report token usage.
                     },

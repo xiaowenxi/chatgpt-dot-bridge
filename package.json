@@ -22,7 +22,7 @@
   ],
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test --test-timeout=60000 test/codex-aeon.test.mjs test/orbit-client.test.mjs test/orbit-integration.test.mjs test/orbit-turn-id.test.mjs test/orbit-effort.test.mjs test/orbit-ask.test.mjs test/orbit-native-sidecar.test.mjs test/orbit-multimodel.test.mjs test/tool-host.test.mjs test/orbit-edit.test.mjs test/orbit-default-root.test.mjs test/orbit-duplicate-output.test.mjs"
+    "test": "node --test --test-timeout=60000 test/codex-aeon.test.mjs test/orbit-client.test.mjs test/orbit-integration.test.mjs test/orbit-turn-id.test.mjs test/orbit-effort.test.mjs test/orbit-ask.test.mjs test/orbit-native-sidecar.test.mjs test/orbit-multimodel.test.mjs test/tool-host.test.mjs test/orbit-edit.test.mjs test/orbit-default-root.test.mjs test/orbit-duplicate-output.test.mjs test/orbit-feature-passthrough.test.mjs"
   },
   "engines": {
     "node": ">=22",
