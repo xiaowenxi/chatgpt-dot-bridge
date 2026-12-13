@@ -621,6 +621,7 @@
   }
 
   /* Apple Segmented Control */
+  #effortSeg { flex-wrap: wrap; }
   .seg {
     display: inline-flex;
     align-items: center;
@@ -1296,6 +1297,8 @@
                 <button type="button" data-effort="high">High</button>
                 <button type="button" data-effort="xhigh">XHigh</button>
                 <button type="button" data-effort="max" class="active">Max</button>
+                <button type="button" data-effort="ultra">Ultra</button>
+                <button type="button" data-effort="persistent">Persistent</button>
               </div>
             </div>
             <div id="effortHint" class="pref-note">默认最高思考深度，适合复杂推理任务。</div>
@@ -1444,6 +1447,17 @@
             </div>
           </div>
         </div>
+      </div>
+    </details>
+    <details class="advanced-panel" id="diagnostics">
+      <summary>最近 10 次请求</summary>
+      <div class="card" style="overflow-x:auto">
+        <p>档位显示请求值 → 本地转发值。上游是否采用待核实。工具列为发给客户端的调用次数。</p>
+        <table style="white-space:nowrap;border-spacing:12px 6px;text-align:left">
+          <thead><tr><th>时间</th><th>入口</th><th>通道</th><th>模型</th><th>档位</th><th>工具</th><th>耗时</th><th>状态</th></tr></thead>
+          <tbody id="requestRows"></tbody>
+        </table>
+        <div id="requestNotice"></div>
       </div>
     </details>
   </main>
@@ -1714,8 +1728,10 @@
       btn.setAttribute("aria-pressed", String(on))
     }
     const hint = $("effortHint")
-    if (eff === "max") {
-      hint.textContent = "默认最高思考深度，适合复杂推理任务。"
+    if (eff === "ultra" || eff === "persistent") {
+      hint.textContent = "仅适用于 GPT-6.3 Astra。其他模型和默认的 Orbit 工具通道使用 Max。"
+    } else if (eff === "max") {
+      hint.textContent = "适合复杂推理任务。"
     } else if (eff === "xhigh") {
       hint.textContent = "深度思考，兼顾质量与等待时间。"
     } else if (eff === "high") {
@@ -2319,6 +2335,32 @@
       toast(`添加失败：${err.message}`)
     }
   })
+
+  let diagnosticTimer
+  async function refreshDiagnostics() {
+    clearTimeout(diagnosticTimer)
+    if (!$("diagnostics").open || document.hidden) return
+    try {
+      const rows = await api("/api/ui/diagnostics")
+      $("requestRows").replaceChildren()
+      $("requestNotice").textContent = rows.length ? "" : "暂无请求"
+      for (const row of rows) {
+        const tr = $("requestRows").insertRow()
+        const model = row.effectiveModel && row.effectiveModel !== row.model
+          ? row.model + " → " + row.effectiveModel : row.model
+        const values = [new Date(row.start).toLocaleTimeString(), row.entry + " · " + row.protocol,
+          row.route, model, row.requested + " → " + (row.effort ?? "—"), row.tools ?? "—",
+          (row.elapsed / 1000).toFixed(1) + " 秒", row.status]
+        for (const value of values) tr.insertCell().textContent = value
+      }
+    } catch {
+      $("requestNotice").textContent = "读取失败，正在重试"
+    }
+    clearTimeout(diagnosticTimer)
+    diagnosticTimer = setTimeout(refreshDiagnostics, 3000)
+  }
+  $("diagnostics").addEventListener("toggle", refreshDiagnostics)
+  document.addEventListener("visibilitychange", refreshDiagnostics)
 
   $("saveBtn").addEventListener("click", () => saveState().catch((e) => toast(`保存失败：${e.message}`)))
   $("reloadBtn").addEventListener("click", () => loadState().then(() => toast("已刷新")))

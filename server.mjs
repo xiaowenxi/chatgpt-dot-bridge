@@ -1,3 +1,4 @@
+import { diagnose, recentRequests } from "./lib/diagnostics.mjs"
 import http from "node:http"
 import fs from "node:fs"
 import path from "node:path"
@@ -18,6 +19,7 @@ import {
   PROVIDER_ID,
   isImageGenerationModel,
   normalizeEffort,
+  clampEffortForModel,
   normalizeServiceTier,
   resolveImageBackendModel,
   stripProviderPrefix,
@@ -39,6 +41,7 @@ import { executeOrbitRequest, getOrbitStats, resolveOrbitEffort, resolveOrbitMod
 import { defaultOrbitWorkspaceRoot, resolveOrbitToolsRoot } from "./lib/orbit-tools-bridge.mjs"
 import {
   executeOrbitNativeResponse,
+  resolveNativeEffort,
   orbitRoute,
 } from "./lib/orbit-native-sidecar.mjs"
 import {
@@ -378,6 +381,10 @@ export function createDotGateway({
         const hdrToken = String(req.headers["x-ui-token"] || url.searchParams.get("token") || "")
         if (hdrToken !== uiToken) {
           return sendJSON(res, 403, { error: "Invalid UI token" })
+        }
+
+        if (method === "GET" && pathname === "/api/ui/diagnostics") {
+          return sendJSON(res, 200, recentRequests(), req)
         }
 
         if (method === "GET" && pathname === "/api/ui/state") {
@@ -871,6 +878,8 @@ export function createDotGateway({
         if (orbitOn) {
           const fallback = typeof orbitLegacyFallback === "boolean" ? orbitLegacyFallback : Boolean(s.orbitLegacyFallback)
           const route = orbitRoute(proto, body, fallback)
+          const useConfiguredEffort = parsed.explicitEffort || ["ultra", "persistent"].includes(s.defaultEffort)
+          const directEffort = useConfiguredEffort ? parsed.effort : undefined
           if (route.native) {
             let configuredRoot = orbitToolsRoot
             if (!configuredRoot) {
@@ -879,37 +888,47 @@ export function createDotGateway({
               } catch {}
             }
             const root = resolveOrbitToolsRoot(body, configuredRoot)
-            const orbitRes = await executeOrbitNativeResponse({
-              body,
-              root,
-              signal: reqCtl.signal,
-            })
+            const orbitRes = await diagnose("直连", parsed, "Orbit 工具", resolveNativeEffort(body, directEffort), reqCtl.signal,
+              () => executeOrbitNativeResponse({
+                body,
+                orbitOptions: { effort: directEffort },
+                root,
+                signal: reqCtl.signal,
+              }))
             await pipeWebResponse(orbitRes, res, req)
             return
           }
           if (route.text) {
-            const orbitRes = await executeOrbitRequest({
-              protocol: proto, body, cred, client: orbitClient, signal: reqCtl.signal,
-              effort: resolveOrbitEffort(orbitEffort ?? store.get().orbitEffort),
-            })
+            const textEffort = directEffort ?? clampEffortForModel(parsed.model, resolveOrbitEffort(orbitEffort ?? s.orbitEffort))
+            const orbitRes = await diagnose("直连", parsed, "Orbit 文本", textEffort, reqCtl.signal,
+              onComplete => executeOrbitRequest({
+                protocol: proto, body, cred, client: orbitClient, signal: reqCtl.signal,
+                effort: textEffort, onComplete,
+              }))
             await pipeWebResponse(orbitRes, res, req)
             return
           }
           if (route.blocked) {
-            return sendJSON(res, 400, route.blocked, req)
+            const blocked = await diagnose("直连", parsed, "Orbit 拦截", null, reqCtl.signal,
+              () => Response.json(route.blocked, { status: 400 }))
+            await pipeWebResponse(blocked, res, req)
+            return
           }
         }
 
-        const webRes = await executeProtocolRequest(parsed, cred, {
-          warmPool: s.warmThreadPool !== false,
-          sessionManager,
-          fetchImpl,
-          signal: reqCtl.signal,
-          imageRoute: String(req.headers["x-codex-image-route"] || "auto").trim(),
-          onComplete({ model, usage }) {
-            if (usage) store.recordUsage(model, usage)
-          },
-        })
+        const webRes = await diagnose("直连", parsed, "Aeon", parsed.effort, reqCtl.signal,
+          onComplete => executeProtocolRequest(parsed, cred, {
+            warmPool: s.warmThreadPool !== false,
+            sessionManager,
+            fetchImpl,
+            signal: reqCtl.signal,
+            imageRoute: String(req.headers["x-codex-image-route"] || "auto").trim(),
+            onComplete(result) {
+              onComplete(result)
+              const { model, usage } = result
+              if (usage) store.recordUsage(model, usage)
+            },
+          }))
         await pipeWebResponse(webRes, res, req)
         return
       }

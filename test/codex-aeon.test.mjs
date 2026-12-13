@@ -126,7 +126,7 @@ function makeMockAsbFetch({ replyChunks = ["PO", "NG"], reasoningChunks = ["thin
 }
 
 test("normalizeEffort, normalizeServiceTier, and stripProviderPrefix handle ultra, fast, priority, and prefixes", () => {
-  assert.equal(normalizeEffort("ultra"), "max")
+  assert.equal(normalizeEffort("ultra"), "ultra")
   assert.equal(normalizeEffort("EXTRA_HIGH"), "xhigh")
   assert.equal(normalizeEffort("unknown", "high"), "high")
   assert.equal(normalizeServiceTier("fast"), "fast")
@@ -812,6 +812,14 @@ test("Local gateway HTTP server serves UI, /v1/models, /v1/responses, /v1/chat/c
     assert.equal(rJson.output_text, "PONG")
     assert.equal(rJson.service_tier, "fast")
     assert.equal(rJson.usage.input_tokens, 100)
+    assert.equal((await fetch(base + "/api/ui/diagnostics")).status, 403)
+    const records = await (await fetch(base + "/api/ui/diagnostics", {
+      headers: { "X-UI-Token": gw.uiToken },
+    })).json()
+    assert.equal(records[0].requested, "ultra")
+    assert.equal(records[0].effort, "max")
+    assert.equal(records[0].status, "完成")
+    assert.ok(!JSON.stringify(records).includes("PONG"))
 
     // 4. /v1/chat/completions stream with X-Codex-Service-Tier: fast
     const cRes = await fetch(`${base}/v1/chat/completions`, {
@@ -1593,9 +1601,9 @@ test("872K max context window: normalizeModelContextWindow, buildModelsListRespo
   assert.equal(parsedHdr.modelContextWindow, null)
 })
 
-test("reasoning.effort aliases, persistent->max safety, Anthropic thinking budget mapping, and Luna clamp", () => {
-  assert.equal(normalizeEffort("persistent"), "max")
-  assert.equal(normalizeEffort("ultra"), "max")
+test("reasoning.effort aliases, persistent support, Anthropic thinking budget mapping, and Luna clamp", () => {
+  assert.equal(normalizeEffort("persistent"), "persistent")
+  assert.equal(normalizeEffort("ultra"), "ultra")
   assert.equal(normalizeEffort("standard"), "medium")
   assert.equal(normalizeEffort("extended"), "high")
   assert.equal(normalizeEffort("extra_high"), "xhigh")
@@ -1866,4 +1874,32 @@ test("auth.import() of Codex auth.json drops rotating refresh_token and auth.ref
     if (prevDisable === undefined) delete process.env.CODEX_AEON_DISABLE_LOCAL_SERVER
     else process.env.CODEX_AEON_DISABLE_LOCAL_SERVER = prevDisable
   }
+})
+
+test("only 6.3 Astra accepts both extended efforts across all three protocols", () => {
+  for (const effort of ["ultra", "persistent"]) {
+    for (const model of ["gpt-6.3-astra", "gpt-6.2-astra", "unknown"]) {
+      const expected = model === "gpt-6.3-astra" ? effort : "max"
+      assert.equal(parseResponsesRequest({ model, reasoning: { effort } }).effort, expected)
+      assert.equal(parseChatRequest({ model, reasoning_effort: effort }).effort, expected)
+      assert.equal(parseAnthropicRequest({ model, output_config: { effort } }).effort, expected)
+    }
+  }
+})
+
+test("diagnostics retain ten recent requests and propagate stream cancellation", async () => {
+  const { diagnose, recentRequests } = await import("../lib/diagnostics.mjs")
+  const parsed = { protocol: "responses", model: "gpt-6.3-astra" }
+  for (let i = 0; i < 11; i++) {
+    await diagnose(String(i), parsed, "Aeon", "high", null, () => Response.json({}))
+  }
+  assert.equal(recentRequests().length, 10)
+  assert.equal(recentRequests().at(-1).entry, "1")
+  let cancelled = false
+  const stream = new ReadableStream({ cancel() { cancelled = true } })
+  const response = await diagnose("直连", parsed, "Orbit 文本", "high", null,
+    () => new Response(stream, { headers: { "Content-Type": "text/event-stream" } }))
+  await response.body.cancel()
+  assert.ok(cancelled)
+  assert.equal(recentRequests()[0].status, "已取消")
 })

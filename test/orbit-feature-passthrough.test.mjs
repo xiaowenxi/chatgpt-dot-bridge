@@ -78,3 +78,21 @@ test("getSharedOrbitClient resets threadId when serviceTier or contextWindow cha
   getSharedOrbitClient(cred, { effort: "max", serviceTier: "flex", contextWindow: null });
   assert.equal(c1.threadId, null);
 });
+
+test("extended native effort requires an explicit opt-in and 6.3 Astra", t => {
+  const key = "CHATGPT_DOT_ORBIT_EXTENDED_EFFORT";
+  const previous = process.env[key];
+  t.after(() => {
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
+  });
+  for (const effort of ["ultra", "persistent"]) {
+    const body = { model: "gpt-6.3-astra", reasoning: { effort } };
+    delete process.env[key];
+    assert.equal(resolveEffort(body), "max");
+    process.env[key] = "1";
+    assert.equal(resolveEffort(body), effort);
+    assert.equal(resolveEffort({ model: body.model }, effort), effort);
+    assert.equal(resolveEffort({ ...body, model: "gpt-6.2-sol" }), "max");
+  }
+});

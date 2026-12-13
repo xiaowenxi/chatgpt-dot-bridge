@@ -134,7 +134,8 @@ test("orbitNativeRequestInfo enables allowlisted models, disables others, and pa
   assert.equal(orbitNativeRequestInfo({ model: "gpt-6.3-astra", reasoning: { effort: "low" } }).effort, "low")
   assert.equal(orbitNativeRequestInfo({ model: "gpt-6.3-astra", reasoning: { effort: "xhigh" } }).effort, "xhigh")
   assert.equal(orbitNativeRequestInfo({ model: "gpt-6.3-astra", reasoning: { effort: "max" } }).effort, "max")
-  assert.equal(orbitNativeRequestInfo({ model: "gpt-6.3-astra", reasoning: { effort: "ultra" } }).effort, "medium")
+  const expected = process.env.CHATGPT_DOT_ORBIT_EXTENDED_EFFORT === "1" ? "ultra" : "max"
+  assert.equal(orbitNativeRequestInfo({ model: "gpt-6.3-astra", reasoning: { effort: "ultra" } }).effort, expected)
   assert.equal(orbitNativeRequestInfo({ model: "gpt-6.3-astra" }).effort, "medium")
 })
 

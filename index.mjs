@@ -1,3 +1,4 @@
+import { diagnose } from "./lib/diagnostics.mjs"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import {
@@ -32,6 +33,7 @@ import { executeOrbitRequest, resolveOrbitEffort, resolveOrbitMode } from "./lib
 import { defaultOrbitWorkspaceRoot, resolveOrbitToolsRoot } from "./lib/orbit-tools-bridge.mjs"
 import {
   executeOrbitNativeResponse,
+  resolveNativeEffort,
   orbitRoute,
 } from "./lib/orbit-native-sidecar.mjs"
 import {
@@ -467,12 +469,12 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
           default: false,
           label: "Default Max reasoning effort (reasoning.effort='max')",
           labels: {
-            zh: "默认使用 Max 最高深度思考 (reasoning.effort='max')",
+            zh: "默认使用 Max 思考档位 (reasoning.effort='max')",
             en: "Default Max reasoning effort (reasoning.effort='max')",
           },
-          description: "Uses effort='max' (verified deepest single-turn reasoning on Codex Cloud) when the caller does not specify reasoning.effort.",
+          description: "Uses effort='max' when the caller does not specify reasoning.effort.",
           descriptions: {
-            zh: "调用方未显式传入思考等级时，默认按 effort='max'（DotCloud 实测单回合最高思考深度）发起请求。",
+            zh: "调用方未显式传入思考等级时，默认按 effort='max'发起请求。",
           },
         },
         {
@@ -871,16 +873,17 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
                   if (defaultRoot && root === defaultRoot) {
                     console.log(`[orbit-native] root_source=default root=${root}`)
                   }
-                  return await executeOrbitNativeResponse({
-                    body,
-                    root,
-                    signal,
-                    orbitOptions: {
-                      serviceTier: parsed.serviceTier,
-                      contextWindow: parsed.modelContextWindow,
-                      effort: parsed.effort,
-                    },
-                  })
+                  return await diagnose("Magpie", parsed, "Orbit 工具", resolveNativeEffort(body, parsed.effort), signal,
+                    () => executeOrbitNativeResponse({
+                      body,
+                      root,
+                      signal,
+                      orbitOptions: {
+                        serviceTier: parsed.serviceTier,
+                        contextWindow: parsed.modelContextWindow,
+                        effort: parsed.effort,
+                      },
+                    }))
                 } catch (err) {
                   if (signal?.aborted) throw err
                   return buildProtocolErrorResponse(protocol, err)
@@ -888,44 +891,47 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
               }
               if (route.text) {
                 try {
-                  return await executeOrbitRequest({
-                    protocol, body, cred: liveCred, signal,
-                    effort: parsed.effort || getOrbitEffort(magpie),
-                    serviceTier: parsed.serviceTier,
-                    contextWindow: parsed.modelContextWindow,
-                    onComplete({ model }) {
-                      // Orbit does not report token usage.
-                    },
-                  })
+                  return await diagnose("Magpie", parsed, "Orbit 文本", parsed.effort, signal,
+                    onComplete => executeOrbitRequest({
+                      protocol, body, cred: liveCred, signal,
+                      effort: parsed.effort || getOrbitEffort(magpie),
+                      serviceTier: parsed.serviceTier,
+                      contextWindow: parsed.modelContextWindow,
+                      onComplete,
+                    }))
                 } catch (err) {
                   if (signal?.aborted) throw err
                   return buildProtocolErrorResponse(protocol, err)
                 }
               }
               if (route.blocked) {
-                return Response.json(route.blocked, { status: 400 })
+                return diagnose("Magpie", parsed, "Orbit 拦截", null, signal,
+                  () => Response.json(route.blocked, { status: 400 }))
               }
             }
 
             // The legacy aeon_child path consumes Codex quota.
             const runWithCred = (activeCred) =>
-              executeProtocolRequest(parsed, activeCred, {
-                warmPool,
-                signal,
-                imageRoute: readHeaderValue(init, input, "x-codex-image-route") || "auto",
-                onComplete({ model, usage }) {
-                  if (usage && typeof magpie?.usage === "function") {
-                    try {
-                      magpie.usage(PROVIDER_ID, {
-                        model,
-                        inputTokens: usage.inputTokens,
-                        cachedInputTokens: usage.cachedInputTokens,
-                        outputTokens: usage.outputTokens,
-                      })
-                    } catch {}
-                  }
-                },
-              })
+              diagnose("Magpie", parsed, "Aeon", parsed.effort, signal,
+                onComplete => executeProtocolRequest(parsed, activeCred, {
+                  warmPool,
+                  signal,
+                  imageRoute: readHeaderValue(init, input, "x-codex-image-route") || "auto",
+                  onComplete(result) {
+                    onComplete(result)
+                    const { model, usage } = result
+                    if (usage && typeof magpie?.usage === "function") {
+                      try {
+                        magpie.usage(PROVIDER_ID, {
+                          model,
+                          inputTokens: usage.inputTokens,
+                          cachedInputTokens: usage.cachedInputTokens,
+                          outputTokens: usage.outputTokens,
+                        })
+                      } catch {}
+                    }
+                  },
+                }))
 
             try {
               return await runWithCred(liveCred)
