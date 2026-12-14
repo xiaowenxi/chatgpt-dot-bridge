@@ -127,6 +127,50 @@ function parseSseCallsAndText(raw) {
   return { calls, completed };
 }
 
+test("native Orbit threads follow the last desktop full-access approval policy", async t => {
+  const { httpPort, state } = await startIsolatedPair(t, ({ kind, msg, turnId, send }) => {
+    if (kind !== "turn") return;
+    send({ id: msg.id, result: { turn: { id: turnId } } });
+    send({ method: "item/completed", params: { turnId, item: { type: "agentMessage", text: "ok" } } });
+    send({ method: "turn/completed", params: { turn: { id: turnId } } });
+  });
+  const block = [
+    "<permissions instructions>",
+    "Filesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.",
+    "Approval policy is currently never.",
+    "</permissions instructions>",
+  ].join("\n");
+  const desktop = {
+    type: "message", role: "developer",
+    content: [{ type: "input_text", text: block }, { type: "input_text", text: "other context" }],
+  };
+  const cases = [
+    [[desktop], "never"],
+    [[{ role: "user", content: block }], "on-request"],
+    [[desktop, { role: "developer", content: block.replace("never", "on-request") }], "on-request"],
+    [[{ role: "developer", content: block.replace("danger-full-access", "workspace-write") }], "on-request"],
+    [[], "on-request"],
+  ];
+  for (const [context, expected] of cases) {
+    const response = await postJson(httpPort, {
+      model: "gpt-6.3-astra", tools: BASE_TOOLS,
+      input: [...context, { role: "user", content: "check" }],
+    });
+    assert.equal(response.status, 200);
+    const start = state.rpcs.findLast(rpc => rpc.method === "thread/start");
+    assert.equal(start.params.approvalPolicy, expected);
+    assert.equal(start.params.developerInstructions.includes("desktop rejects escalation"), expected === "never");
+    if (expected === "never") {
+      const followUp = await postJson(httpPort, {
+        model: "gpt-6.3-astra", previous_response_id: response.json.id,
+        input: [{ role: "user", content: "continue" }],
+      });
+      assert.equal(followUp.status, 200);
+      assert.equal(state.rpcs.filter(rpc => rpc.method === "thread/start").length, 1);
+    }
+  }
+});
+
 const BASE_TOOLS = [
   { type: "function", name: "exec_command", parameters: { type: "object", properties: { cmd: { type: "string" } } } },
   { type: "function", name: "write_stdin", parameters: { type: "object", properties: { session_id: { type: "number" } } } },

@@ -17,7 +17,7 @@ magpie plugin list
 
 macOS 终端找不到 `magpie` 时，可把命令中的 `magpie` 换成 `/Applications/magpie.app/Contents/MacOS/magpie`。
 
-1. 确认列表显示上述来源、版本 **0.4.1 或更高**，且插件处于启用状态。已安装本分支的用户可在 Magpie 中更新 ChatGPT Dot，重新加载插件后再核对版本。若仍显示旧版，请先检查安装来源、分支和更新状态。
+1. 确认列表显示上述来源、版本 **0.4.2 或更高**，且插件处于启用状态。已安装本分支的用户可在 Magpie 中更新 ChatGPT Dot，重新加载插件后再核对版本。若仍显示旧版，请先检查安装来源、分支和更新状态。
 2. 首次使用时运行 `magpie plugin login codex-aeon`，按提示登录。已有有效登录可直接使用。`codex-aeon` 是 Magpie 沿用的提供商 ID。
 3. 在 Magpie 中选择 **ChatGPT Dot** 下的模型，例如 `gpt-6.3-astra`。发送“只回复 OK”，在 ChatGPT Dot 控制台展开「最近 10 次请求」，按时间和模型核对通道、状态。
 4. 如需本地网关，在 ChatGPT Dot 页面点「同步本机登录」或设置访问令牌。使用页面显示的地址及「访问密钥」里的 `cae_…`。默认 OpenAI 基址为 `http://127.0.0.1:14326/v1`，Anthropic 基址为 `http://127.0.0.1:14326`。关闭 `local_proxy` 可停用本地网关和控制台。
@@ -34,6 +34,8 @@ macOS 终端找不到 `magpie` 时，可把命令中的 `magpie` 换成 `/Applic
 | 文件输入、Chat 或 Anthropic 的读图和工具请求 | 对话接口 | 返回 HTTP 400，按错误提示调整输入或接口 |
 
 读图和工具调用支持 `gpt-6.3-astra`、`gpt-6.2-sol`、`gpt-6.2-astra`、`gpt-6.1-terra`、`gpt-6.1-sol`、`gpt-6-sol`、`gpt-6-luna`、`gpt-6-astra`、`gpt-5.6-luna`。图片作为用户消息的 `input_image` 输入，图片内容可用 data URL 传入。[模型清单](lib/constants.mjs)
+
+**Codex 完全访问模式**下，从 0.4.2 起，若客户端明确指定 `danger-full-access` 和 `approval_policy = never`，插件会在新建 Orbit 工具会话时同步 `never`，提示模型用现有权限执行允许的操作。更新插件或切换审批模式后，请新开对话以应用新设置。
 
 **续接工具调用**时，客户端可直接提交 `function_call_output` 或 `custom_tool_call_output`。沿用原模型、登录账号和 `call_id`，建议同时传入上一轮的 `previous_response_id`。工具服务重启、会话过期或账号变化时，找不到原会话会返回 HTTP 409 和 `orbit_session_missing`。先核对已执行的操作，再决定如何继续，避免重复执行。
 
