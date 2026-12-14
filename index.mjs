@@ -2,7 +2,6 @@ import { diagnose } from "./lib/diagnostics.mjs"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import {
-  DEFAULT_IMAGE_MODELS,
   DEFAULT_LOCAL_PORT,
   DEFAULT_MODELS,
   ICON_DATA_URI,
@@ -12,24 +11,24 @@ import {
   NPM_RESPONSES,
   PROVIDER_ID,
   PROVIDER_NAME,
-  isImageGenerationModel,
+  IMAGE_DISABLED_ERROR,
+  isConversationModel,
   normalizeEffort,
   normalizeServiceTier,
   toMagpieServiceTiers,
 } from "./lib/constants.mjs"
 import {
+  createCredentialResolver,
   defaultCodexAuthPath,
   extractTokenMeta,
   parseCodexAuthText,
   readLocalCodexAuth,
   refreshOAuthToken,
-  resolveUpstreamCredential,
 } from "./lib/auth.mjs"
 import {
   listLiveModels,
-  readAccountRateLimits,
 } from "./lib/aeon-client.mjs"
-import { executeOrbitRequest, resolveOrbitEffort, resolveOrbitMode } from "./lib/orbit-client.mjs"
+import { executeOrbitRequest, resolveOrbitEffort } from "./lib/orbit-client.mjs"
 import { defaultOrbitWorkspaceRoot, resolveOrbitToolsRoot } from "./lib/orbit-tools-bridge.mjs"
 import {
   executeOrbitNativeResponse,
@@ -39,11 +38,8 @@ import {
 import {
   buildModelsListResponse,
   buildProtocolErrorResponse,
-  executeImageGenerationRequest,
-  executeProtocolRequest,
   parseAnthropicRequest,
   parseChatRequest,
-  parseImageRequestPayload,
   parseResponsesRequest,
 } from "./lib/translator.mjs"
 
@@ -151,44 +147,11 @@ function readHeaderValue(init, input, name) {
   return undefined
 }
 
-function mergeWithImageModels(models) {
-  const out = [...(Array.isArray(models) ? models : [])]
-  const seen = new Set(out.map((m) => String(m?.id || "").toLowerCase()))
-  for (const im of DEFAULT_IMAGE_MODELS) {
-    if (!seen.has(im.id.toLowerCase())) {
-      out.push(im)
-    }
-  }
-  return out
+function conversationEntries(models) {
+  return Object.entries(models ?? {}).filter(([id, model]) => isConversationModel(model, id))
 }
 
 function toConfigModel(m, { maxContextWindow = true } = {}) {
-  if (m.imageOutput || isImageGenerationModel(m.id)) {
-    return {
-      id: m.id,
-      name: m.name,
-      reasoning: false,
-      attachment: true,
-      tool_call: false,
-      temperature: false,
-      fast: false,
-      serviceTiers: [],
-      limit: {
-        context: maxContextWindow ? (m.maxContext || MAX_MODEL_CONTEXT_WINDOW) : (m.context || 272000),
-        output: m.output || 128000,
-      },
-      modalities: {
-        input: ["text", "image"],
-        output: ["image"],
-      },
-      variants: {},
-      provider: {
-        npm: NPM_CHAT,
-        api: VIRTUAL_BASE_URL,
-      },
-      also: [NPM_RESPONSES, NPM_ANTHROPIC],
-    }
-  }
   const variants = Object.fromEntries((m.efforts || ["low", "medium", "high", "xhigh", "max"]).map((e) => [e, {}]))
   const serviceTiers = toMagpieServiceTiers(m.serviceTiers)
   const fast = serviceTiers.includes("priority")
@@ -219,39 +182,6 @@ function toConfigModel(m, { maxContextWindow = true } = {}) {
 }
 
 function toRuntimeModel(m, { maxContextWindow = true } = {}) {
-  if (m.imageOutput || isImageGenerationModel(m.id)) {
-    return {
-      id: m.id,
-      providerID: PROVIDER_ID,
-      name: m.name,
-      api: {
-        id: m.id,
-        url: VIRTUAL_BASE_URL,
-        npm: NPM_CHAT,
-      },
-      status: "active",
-      headers: {},
-      options: {},
-      cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-      fast: false,
-      serviceTiers: [],
-      limit: {
-        context: maxContextWindow ? (m.maxContext || MAX_MODEL_CONTEXT_WINDOW) : (m.context || 272000),
-        output: m.output || 128000,
-      },
-      capabilities: {
-        temperature: false,
-        reasoning: false,
-        attachment: true,
-        toolcall: false,
-        input: { text: true, image: true, audio: false, video: false, pdf: false },
-        output: { text: false, image: true, audio: false, video: false, pdf: false },
-        interleaved: false,
-      },
-      variants: {},
-      also: [NPM_RESPONSES, NPM_ANTHROPIC],
-    }
-  }
   const variants = Object.fromEntries((m.efforts || ["low", "medium", "high", "xhigh", "max"]).map((e) => [e, {}]))
   const serviceTiers = toMagpieServiceTiers(m.serviceTiers)
   const fast = serviceTiers.includes("priority")
@@ -300,14 +230,6 @@ function getBoolOption(magpie, key, fallback) {
     if (typeof val === "boolean") return val
   } catch {}
   return fallback
-}
-
-function getOrbitMode(magpie) {
-  let value
-  try {
-    value = magpie?.option?.(PROVIDER_ID, "orbit_mode")
-  } catch {}
-  return resolveOrbitMode(value)
 }
 
 function getOrbitEffort(magpie) {
@@ -359,6 +281,7 @@ async function importLocalCodexSignIn({ signal } = {}) {
 }
 
 export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {}) {
+  const resolveUpstreamCredential = createCredentialResolver()
   // Start the local gateway only when invoked by Magpie (never on static import); see watchLocalService.
   const rawPort = Number(pluginOptions?.port)
   const port = Number.isInteger(rawPort) && rawPort > 0 && rawPort < 65536 ? rawPort : DEFAULT_LOCAL_PORT
@@ -430,7 +353,7 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
             zh: "默认开启 Ultra Fast 极速模式 (service_tier='ultrafast')",
             en: "Default Ultra Fast mode (service_tier='ultrafast')",
           },
-          description: "Sends serviceTier='ultrafast' on aeon_child Prewarm and AddUserMessage (highest speed tier on supported models).",
+          description: "Sends serviceTier='ultrafast' on Orbit requests (highest speed tier on supported models).",
           descriptions: {
             zh: "调用方未显式关闭时，默认以 serviceTier='ultrafast' 发起请求（最高极速档，支持 gpt-6.2-sol / gpt-6.2-astra / gpt-6.1-sol / gpt-6-astra）。",
           },
@@ -444,9 +367,9 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
             zh: "默认开启 Fast 加速模式 (service_tier='fast')",
             en: "Default Fast mode (service_tier='fast')",
           },
-          description: "Sends serviceTier='fast' on aeon_child Prewarm and AddUserMessage when the caller does not specify service_tier.",
+          description: "Sends serviceTier='fast' on Orbit requests when the caller does not specify service_tier.",
           descriptions: {
-            zh: "调用方未显式传入 service_tier 时，默认以 serviceTier='fast' 发起请求（约 1.5x~2x 生成速度，部分模型会增加配额消耗）。",
+            zh: "调用方未显式传入 service_tier 时，默认以 serviceTier='fast' 发起请求。",
           },
         },
         {
@@ -458,9 +381,9 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
             zh: "开启最大上下文窗口 (872K / 有效 828K)",
             en: "Max context window (872K / 828K effective)",
           },
-          description: "Sends config.model_context_window=872000 on aeon_child Prewarm to unlock Codex Cloud's 872K (828.4K effective) maximum context window.",
+          description: "Sends config.model_context_window=872000 on Orbit requests.",
           descriptions: {
-            zh: "在 aeon_child Prewarm 中传入 config.model_context_window=872000，解锁 Codex Cloud 服务端最大 872K（95% 有效 828.4K）上下文窗口。",
+            zh: "向 Orbit 请求 872K 上下文窗口。",
           },
         },
         {
@@ -478,59 +401,6 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
           },
         },
         {
-          key: "reasoning_summary",
-          default: true,
-          label: "Stream reasoning summary",
-          labels: {
-            zh: "流式输出思考摘要",
-            en: "Stream reasoning summary",
-          },
-          description: "Requests auto reasoning summary deltas from ThreadService/Attach.",
-          descriptions: {
-            zh: "请求 AddUserMessage 返回自动思考摘要并通过 Attach 实时流式透传。",
-          },
-        },
-        {
-          key: "warm_thread_pool",
-          default: true,
-          label: "Prewarm standby aeon_child threads",
-          labels: {
-            zh: "预热空闲 aeon_child 线程（提速）",
-            en: "Prewarm standby aeon_child threads",
-          },
-          description: "Keeps clean unused prewarmed aeon_child threads ready to cut first-token latency.",
-          descriptions: {
-            zh: "后台保持干净的未用 aeon_child 预热线程，显著降低首字延迟且零会话串扰。",
-          },
-        },
-        {
-          key: "orbit_mode",
-          placement: "top",
-          default: true,
-          label: "Orbit/Dot transport (does not use Codex 5h/7d quota)",
-          labels: {
-            zh: "走 Orbit/Dot 独立通道（不占 Codex 5h/7d 额度）",
-          },
-          description: "Uses an unofficial endpoint for text-only chat. Requests with tools, images, or files fall back to aeon_child and consume Codex quota.",
-          descriptions: {
-            zh: "纯文本对话使用非官方接口。含工具、图片或文件的请求会回退到 aeon_child，消耗 Codex 额度。",
-          },
-        },
-        {
-          key: "orbit_legacy_fallback",
-          placement: "top",
-          default: false,
-          label: "Fall back to legacy aeon_child when Orbit cannot serve (uses Codex quota)",
-          labels: {
-            zh: "Orbit 不支持时回退旧通道（消耗 Codex 额度）",
-            en: "Fall back to legacy aeon_child when Orbit cannot serve (uses Codex quota)",
-          },
-          description: "When Orbit mode is on and a request cannot use Orbit text or the native tool bridge, fall back to legacy aeon_child (consumes Codex 5h/7d quota) instead of returning 400.",
-          descriptions: {
-            zh: "Orbit 模式开启且请求无法走 Orbit 纯文本或原生工具桥时，回退旧通道 aeon_child（消耗 Codex 5h/7d 额度），而不是返回 400。",
-          },
-        },
-        {
           key: "orbit_default_workspace",
           placement: "top",
           default: true,
@@ -539,23 +409,9 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
             zh: "请求没有工作目录时使用插件默认目录",
             en: "Use a default workspace when the request has no cwd",
           },
-          description: "When Chat/Anthropic clients omit <cwd>, the native tool bridge uses a dedicated empty plugin directory as the Orbit workspace. Tools still run on the client, and this directory is not a security sandbox. Disable to keep returning 400.",
+          description: "When Responses clients omit <cwd>, the native tool bridge uses a dedicated empty plugin directory as the Orbit workspace. Tools still run on the client, and this directory is not a security sandbox. Disable to keep returning 400.",
           descriptions: {
-            zh: "Chat/Anthropic 客户端不带 <cwd> 时，原生工具桥用插件专用空目录作为 Orbit 工作区；工具仍由客户端执行，此目录不是安全沙箱；关闭则保持原 400。",
-          },
-        },
-        {
-          key: "image_dot_fallback",
-          placement: "top",
-          default: false,
-          label: "Fall back to legacy aeon_child when direct image generation fails (uses Codex quota)",
-          labels: {
-            zh: "生图直连失败时回退旧通道（消耗 Codex 额度）",
-            en: "Fall back to legacy aeon_child when direct image generation fails (uses Codex quota)",
-          },
-          description: "When image route is auto and the direct Codex Images endpoint fails, fall back to legacy aeon_child (consumes Codex 5h/7d quota) instead of returning the direct error.",
-          descriptions: {
-            zh: "生图路由为 auto 且 Codex 直连生图接口失败时，回退旧通道 aeon_child（消耗 Codex 5h/7d 额度），而不是直接返回直连错误。",
+            zh: "Responses 客户端不带 <cwd> 时，原生工具桥用插件专用空目录作为 Orbit 工作区；工具仍由客户端执行，此目录不是安全沙箱；关闭则保持原 400。",
           },
         },
       ],
@@ -619,70 +475,43 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
         // when it expires the user imports again.
         if (md.source === "codex-cli" || md.source === "magpie-codex" || md.source === "import") return undefined
         if (!auth.refresh) return undefined
-        const next = await refreshOAuthToken(auth.refresh)
+        const next = auth.access || auth.key
+          ? await resolveUpstreamCredential(auth, { forceRefresh: true })
+          : await refreshOAuthToken(auth.refresh)
+        if (!next) return undefined
         return {
           access: next.accessToken,
           refresh: next.refreshToken,
           expires: next.expires,
           accountId: next.email || next.accountId || auth.accountId,
-          metadata: { ...md, accountId: next.accountId || md.accountId, email: next.email || md.email, plan: next.plan || md.plan, idToken: next.idToken || md.idToken },
+          metadata: {
+            ...md,
+            accountId: next.accountId || md.accountId,
+            userId: next.userId || md.userId,
+            email: next.email || md.email,
+            plan: next.plan || md.plan,
+            idToken: next.idToken || md.idToken,
+          },
         }
       },
 
       async usage(getAuth, _provider, { signal } = {}) {
         const stored = await getAuth()
-        const cred = await resolveUpstreamCredential(stored, { signal })
+        const cred = await resolveUpstreamCredential(stored, { signal, getAuth })
         if (!cred) return { error: "not signed in", signIn: "kept" }
         await persistRefreshedAuth(stored, cred)
-        if (getOrbitMode(magpie)) {
-          return {
-            plan: formatPlanName(cred.plan),
-            user: cred.email || cred.accountId || "",
-            windows: [],
-            signIn: "renewed",
-          }
-        }
-        try {
-          const rl = await readAccountRateLimits(cred, { signal })
-          if (!rl) return { user: cred.email || cred.accountId, plan: formatPlanName(cred.plan), windows: [], signIn: "kept" }
-          const windows = []
-          if (rl.primary) {
-            const mins = Number(rl.primary.windowDurationMins || 300)
-            windows.push({
-              name: mins === 300 ? "5h" : `${Math.round(mins / 60)}h`,
-              used: Number(rl.primary.usedPercent || 0),
-              resetsAt: rl.primary.resetsAt ? Number(rl.primary.resetsAt) : undefined,
-              span: mins * 60,
-            })
-          }
-          if (rl.secondary) {
-            const mins = Number(rl.secondary.windowDurationMins || 10080)
-            windows.push({
-              name: mins >= 10080 ? "7d" : `${Math.round(mins / 1440)}d`,
-              used: Number(rl.secondary.usedPercent || 0),
-              resetsAt: rl.secondary.resetsAt ? Number(rl.secondary.resetsAt) : undefined,
-              span: mins * 60,
-            })
-          }
-          return {
-            plan: formatPlanName(rl.planType || cred.plan),
-            user: cred.email || cred.accountId || "",
-            balance: rl.credits?.hasCredits ? String(rl.credits.balance ?? "0") : "",
-            windows,
-            signIn: "renewed",
-          }
-        } catch (err) {
-          return {
-            error: err?.message || String(err),
-            signIn: err?.signIn || "kept",
-          }
+        return {
+          plan: formatPlanName(cred.plan),
+          user: cred.email || cred.accountId || "",
+          windows: [],
+          signIn: "renewed",
         }
       },
 
       async loader(getAuth) {
         nudgeLocalService()
         const stored = await getAuth()
-        const cred = await resolveUpstreamCredential(stored)
+        const cred = await resolveUpstreamCredential(stored, { getAuth })
         if (!cred) return {}
         await persistRefreshedAuth(stored, cred)
 
@@ -732,11 +561,19 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
               )
             }
 
-            let freshStored = stored
+            if (isImageGen || isImageEdit) {
+              return Response.json({ error: IMAGE_DISABLED_ERROR }, { status: 400 })
+            }
+
             let liveCred
             try {
-              freshStored = await getAuth().catch(() => stored)
-              liveCred = (await resolveUpstreamCredential(freshStored, { signal })) || cred
+              const freshStored = await getAuth()
+              liveCred = await resolveUpstreamCredential(freshStored, { signal, getAuth })
+              if (!liveCred) {
+                return buildProtocolErrorResponse(inferredProto, Object.assign(
+                  new Error("请先登录 ChatGPT Dot"), { httpStatus: 401 },
+                ))
+              }
               await persistRefreshedAuth(freshStored, liveCred)
             } catch (err) {
               if (signal?.aborted) throw err
@@ -749,70 +586,10 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
             if (isModels) {
               const live = await listLiveModels(liveCred, { signal }).catch(() => [])
               return Response.json(
-                buildModelsListResponse(mergeWithImageModels(live.length ? live : DEFAULT_MODELS), {
+                buildModelsListResponse(live.length ? live : DEFAULT_MODELS, {
                   maxContextWindow: maxCtxEnabled,
                 }),
               )
-            }
-
-            if (isImageGen || isImageEdit) {
-              const contentType = readHeaderValue(init, input, "content-type") || ""
-              let formData = null
-              let rawBody = null
-              if (typeof FormData !== "undefined" && init.body instanceof FormData) {
-                formData = init.body
-              } else if (typeof init.body === "string") {
-                rawBody = init.body
-              } else if (init.body instanceof Uint8Array || Buffer.isBuffer(init.body)) {
-                rawBody = Buffer.from(init.body)
-              } else if (init.body instanceof ArrayBuffer) {
-                rawBody = Buffer.from(init.body)
-              } else if (init.body && typeof init.body.arrayBuffer === "function") {
-                rawBody = Buffer.from(await init.body.arrayBuffer())
-              } else if (init.body && typeof init.body.getReader === "function") {
-                rawBody = Buffer.from(await new Response(init.body).arrayBuffer())
-              } else if (input instanceof Request) {
-                if (contentType.toLowerCase().includes("multipart/form-data")) {
-                  formData = await input.formData()
-                } else {
-                  rawBody = Buffer.from(await input.arrayBuffer())
-                }
-              }
-
-              let imgReq
-              try {
-                imgReq = await parseImageRequestPayload({
-                  contentType,
-                  rawBody,
-                  formData,
-                  isEdit: isImageEdit,
-                })
-              } catch (err) {
-                return buildProtocolErrorResponse("chat", err)
-              }
-
-              const storeDefaultTier = normalizeServiceTier(localServiceRef?.store?.get?.()?.defaultServiceTier, null)
-              const optionDefaultTier = getBoolOption(magpie, "ultrafast_mode", false)
-                ? "ultrafast"
-                : getBoolOption(magpie, "fast_mode", false)
-                  ? "fast"
-                  : null
-              const headerTier = normalizeServiceTier(readHeaderValue(init, input, "x-codex-service-tier"), null)
-              const backendModel = readHeaderValue(init, input, "x-codex-image-backend") || ""
-              const imageRoute = readHeaderValue(init, input, "x-codex-image-route") || "auto"
-
-              try {
-                return await executeImageGenerationRequest(imgReq, liveCred, {
-                  signal,
-                  serviceTier: headerTier ?? optionDefaultTier ?? storeDefaultTier,
-                  backendModel,
-                  imageRoute,
-                  allowAutoDotFallback: getBoolOption(magpie, "image_dot_fallback", false),
-                })
-              } catch (err) {
-                if (signal?.aborted) throw err
-                return buildProtocolErrorResponse("chat", err)
-              }
             }
 
             let bodyText = ""
@@ -844,9 +621,7 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
               headerServiceTier: readHeaderValue(init, input, "x-codex-service-tier"),
               modelContextWindow: maxCtxEnabled ? MAX_MODEL_CONTEXT_WINDOW : null,
               headerContextWindow: readHeaderValue(init, input, "x-codex-context-window"),
-              reasoningSummary: getBoolOption(magpie, "reasoning_summary", true),
             }
-            const warmPool = getBoolOption(magpie, "warm_thread_pool", true)
 
             let parsed
             if (isResponses) {
@@ -858,102 +633,47 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
             }
 
             const protocol = isResponses ? "responses" : isMessages ? "anthropic" : "chat"
-            if (getOrbitMode(magpie)) {
-              const route = orbitRoute(protocol, body, getBoolOption(magpie, "orbit_legacy_fallback", false))
+            const route = orbitRoute(protocol, body, parsed.outputSchemaError)
+            if (route.blocked) {
+              return diagnose("Magpie", parsed, "Orbit 拦截", null, signal,
+                () => Response.json(route.blocked, { status: 400 }))
+            }
+            try {
               if (route.native) {
-                try {
-                  let defaultRoot
-                  if (!process.env.CHATGPT_DOT_ORBIT_ROOT && getBoolOption(magpie, "orbit_default_workspace", true)) {
-                    try {
-                      defaultRoot = defaultOrbitWorkspaceRoot()
-                    } catch {}
-                  }
-                  const configured = process.env.CHATGPT_DOT_ORBIT_ROOT || defaultRoot
-                  const root = resolveOrbitToolsRoot(body, configured)
-                  if (defaultRoot && root === defaultRoot) {
-                    console.log(`[orbit-native] root_source=default root=${root}`)
-                  }
-                  return await diagnose("Magpie", parsed, "Orbit 工具", resolveNativeEffort(body, parsed.effort), signal,
-                    () => executeOrbitNativeResponse({
-                      body,
-                      root,
-                      signal,
-                      orbitOptions: {
-                        serviceTier: parsed.serviceTier,
-                        contextWindow: parsed.modelContextWindow,
-                        effort: parsed.effort,
-                      },
-                    }))
-                } catch (err) {
-                  if (signal?.aborted) throw err
-                  return buildProtocolErrorResponse(protocol, err)
+                let defaultRoot
+                if (!process.env.CHATGPT_DOT_ORBIT_ROOT && getBoolOption(magpie, "orbit_default_workspace", true)) {
+                  try {
+                    defaultRoot = defaultOrbitWorkspaceRoot()
+                  } catch {}
                 }
-              }
-              if (route.text) {
-                try {
-                  return await diagnose("Magpie", parsed, "Orbit 文本", parsed.effort, signal,
-                    onComplete => executeOrbitRequest({
-                      protocol, body, cred: liveCred, signal,
-                      effort: parsed.effort || getOrbitEffort(magpie),
+                const configured = process.env.CHATGPT_DOT_ORBIT_ROOT || defaultRoot
+                const root = resolveOrbitToolsRoot(body, configured)
+                if (defaultRoot && root === defaultRoot) {
+                  console.log(`[orbit-native] root_source=default root=${root}`)
+                }
+                return await diagnose("Magpie", parsed, "Orbit 工具", resolveNativeEffort(body, parsed.effort), signal,
+                  () => executeOrbitNativeResponse({
+                    body, cred: liveCred,
+                    root,
+                    signal,
+                    orbitOptions: {
                       serviceTier: parsed.serviceTier,
                       contextWindow: parsed.modelContextWindow,
-                      onComplete,
-                    }))
-                } catch (err) {
-                  if (signal?.aborted) throw err
-                  return buildProtocolErrorResponse(protocol, err)
-                }
+                      effort: parsed.effort,
+                    },
+                  }))
               }
-              if (route.blocked) {
-                return diagnose("Magpie", parsed, "Orbit 拦截", null, signal,
-                  () => Response.json(route.blocked, { status: 400 }))
-              }
-            }
-
-            // The legacy aeon_child path consumes Codex quota.
-            const runWithCred = (activeCred) =>
-              diagnose("Magpie", parsed, "Aeon", parsed.effort, signal,
-                onComplete => executeProtocolRequest(parsed, activeCred, {
-                  warmPool,
-                  signal,
-                  imageRoute: readHeaderValue(init, input, "x-codex-image-route") || "auto",
-                  onComplete(result) {
-                    onComplete(result)
-                    const { model, usage } = result
-                    if (usage && typeof magpie?.usage === "function") {
-                      try {
-                        magpie.usage(PROVIDER_ID, {
-                          model,
-                          inputTokens: usage.inputTokens,
-                          cachedInputTokens: usage.cachedInputTokens,
-                          outputTokens: usage.outputTokens,
-                        })
-                      } catch {}
-                    }
-                  },
+              return await diagnose("Magpie", parsed, "Orbit 文本", parsed.effort, signal,
+                onComplete => executeOrbitRequest({
+                  protocol, body, cred: liveCred, signal,
+                  effort: parsed.effort || getOrbitEffort(magpie),
+                  serviceTier: parsed.serviceTier,
+                  contextWindow: parsed.modelContextWindow,
+                  onComplete,
                 }))
-
-            try {
-              return await runWithCred(liveCred)
             } catch (err) {
               if (signal?.aborted) throw err
-              const isAuthErr = err?.httpStatus === 401 || err?.signIn === "expired"
-              if (isAuthErr && liveCred.refreshToken) {
-                const renewed = await resolveUpstreamCredential(freshStored || stored, {
-                  forceRefresh: true,
-                  signal,
-                }).catch(() => null)
-                if (renewed?.accessToken && renewed.accessToken !== liveCred.accessToken) {
-                  await persistRefreshedAuth(freshStored || stored, renewed)
-                  try {
-                    return await runWithCred(renewed)
-                  } catch (retryErr) {
-                    if (signal?.aborted) throw retryErr
-                    return buildProtocolErrorResponse(parsed.protocol, retryErr)
-                  }
-                }
-              }
-              return buildProtocolErrorResponse(parsed.protocol, err)
+              return buildProtocolErrorResponse(protocol, err)
             }
           },
         }
@@ -967,14 +687,14 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
       const storeMaxCtx = localServiceRef?.store?.get?.()?.maxContextWindow
       const maxCtxEnabled = storeMaxCtx !== false
       const defaultMap = Object.fromEntries(
-        mergeWithImageModels(DEFAULT_MODELS).map((m) => [m.id, toConfigModel(m, { maxContextWindow: maxCtxEnabled })]),
+        DEFAULT_MODELS.map((m) => [m.id, toConfigModel(m, { maxContextWindow: maxCtxEnabled })]),
       )
       config.provider[PROVIDER_ID] = {
         name: PROVIDER_NAME,
         npm: NPM_RESPONSES,
         api: VIRTUAL_BASE_URL,
         ...was,
-        models: { ...defaultMap, ...(was.models ?? {}) },
+        models: { ...defaultMap, ...Object.fromEntries(conversationEntries(was.models)) },
       }
     },
 
@@ -982,14 +702,12 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
       id: PROVIDER_ID,
       async models(provider, { auth, signal } = {}) {
         nudgeLocalService()
-        const cred = await resolveUpstreamCredential(auth, { signal }).catch(() => null)
+        const cred = auth && await resolveUpstreamCredential(auth, { signal }).catch(() => null)
         if (!cred) {
           if (!provider?.models || typeof provider.models !== "object") return provider?.models
           return Object.fromEntries(
-            Object.entries(provider.models).map(([id, m]) => {
+            conversationEntries(provider.models).map(([id, m]) => {
               if (!m || typeof m !== "object") return [id, m]
-              const isImg = Boolean(m.imageOutput || m.capabilities?.output?.image || isImageGenerationModel(m.id || id))
-              if (isImg) return [id, { ...m, fast: false, serviceTiers: [] }]
               const serviceTiers = toMagpieServiceTiers(m.serviceTiers)
               const fast = typeof m.fast === "boolean" ? m.fast : serviceTiers.includes("priority")
               return [id, { ...m, fast, serviceTiers }]
@@ -1003,12 +721,12 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
           const live = await listLiveModels(cred, { signal })
           if (live.length > 0) {
             return Object.fromEntries(
-              mergeWithImageModels(live).map((m) => [m.id, toRuntimeModel(m, { maxContextWindow: maxCtxEnabled })]),
+              live.map((m) => [m.id, toRuntimeModel(m, { maxContextWindow: maxCtxEnabled })]),
             )
           }
         } catch (err) {
           const fallback = Object.fromEntries(
-            mergeWithImageModels(DEFAULT_MODELS).map((m) => [m.id, toRuntimeModel(m, { maxContextWindow: maxCtxEnabled })]),
+            DEFAULT_MODELS.map((m) => [m.id, toRuntimeModel(m, { maxContextWindow: maxCtxEnabled })]),
           )
           fallback[FELL_BACK] = true
           fallback[FELL_BACK_WHY] = err?.message || String(err)
@@ -1016,7 +734,7 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
           return fallback
         }
         const fallback = Object.fromEntries(
-          mergeWithImageModels(DEFAULT_MODELS).map((m) => [m.id, toRuntimeModel(m, { maxContextWindow: maxCtxEnabled })]),
+          DEFAULT_MODELS.map((m) => [m.id, toRuntimeModel(m, { maxContextWindow: maxCtxEnabled })]),
         )
         fallback[FELL_BACK] = true
         return fallback

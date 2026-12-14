@@ -11,7 +11,7 @@ import {
   zstdDecompressSync,
 } from "node:zlib"
 import {
-  DEFAULT_IMAGE_MODELS,
+  IMAGE_DISABLED_ERROR,
   DEFAULT_LOCAL_HOST,
   DEFAULT_LOCAL_PORT,
   DEFAULT_MODELS,
@@ -21,23 +21,20 @@ import {
   normalizeEffort,
   clampEffortForModel,
   normalizeServiceTier,
-  resolveImageBackendModel,
   stripProviderPrefix,
 } from "./lib/constants.mjs"
 import { StateStore, maskSecret } from "./lib/store.mjs"
 import {
+  createCredentialResolver,
   defaultCodexAuthPath,
   extractTokenMeta,
   readLocalCodexAuth,
-  resolveUpstreamCredential,
 } from "./lib/auth.mjs"
 import {
-  AeonChildSessionManager,
-  executeAeonChildStream,
   listLiveModels,
   readAccountRateLimits,
 } from "./lib/aeon-client.mjs"
-import { executeOrbitRequest, getOrbitStats, resolveOrbitEffort, resolveOrbitMode } from "./lib/orbit-client.mjs"
+import { executeOrbitRequest, getOrbitStats, resolveOrbitEffort, OrbitClient, requestToPrompt } from "./lib/orbit-client.mjs"
 import { defaultOrbitWorkspaceRoot, resolveOrbitToolsRoot } from "./lib/orbit-tools-bridge.mjs"
 import {
   executeOrbitNativeResponse,
@@ -47,11 +44,8 @@ import {
 import {
   buildModelsListResponse,
   classifyProtocolError,
-  executeImageGenerationRequest,
-  executeProtocolRequest,
   parseAnthropicRequest,
   parseChatRequest,
-  parseImageRequestPayload,
   parseResponsesRequest,
 } from "./lib/translator.mjs"
 
@@ -133,7 +127,7 @@ function corsHeaders(req, extra = {}) {
   if (allow) {
     headers["Access-Control-Allow-Origin"] = allow
     headers["Access-Control-Allow-Headers"] =
-      "Authorization, Content-Type, X-Api-Key, X-UI-Token, X-Codex-Service-Tier, X-Codex-Context-Window, X-Codex-Reasoning-Effort, X-Codex-Image-Backend, X-Codex-Image-Route, Anthropic-Version"
+      "Authorization, Content-Type, X-Api-Key, X-UI-Token, X-Codex-Service-Tier, X-Codex-Context-Window, X-Codex-Reasoning-Effort, Anthropic-Version"
     headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
   }
   return headers
@@ -218,14 +212,12 @@ export function createDotGateway({
   host = DEFAULT_LOCAL_HOST,
   statePath,
   fetchImpl = fetch,
-  sessionManager = new AeonChildSessionManager(),
-  orbitMode,
   orbitEffort,
   orbitClient,
-  orbitLegacyFallback,
   orbitToolsRoot = process.env.CHATGPT_DOT_ORBIT_ROOT,
 } = {}) {
   const store = new StateStore(statePath, port)
+  const resolveUpstreamCredential = createCredentialResolver()
   const uiToken = crypto.randomBytes(16).toString("hex")
   const loopbackOnly = isLoopbackHost(host)
   let allowedOrigins = ownOrigins(port)
@@ -235,6 +227,7 @@ export function createDotGateway({
     allowedHosts = ownHosts(p)
   }
 
+  const refreshedLogins = new WeakMap()
   async function getUpstreamCred(signal) {
     const manual = store.get().upstreamAuth
     if (manual && manual.accessToken) {
@@ -258,6 +251,9 @@ export function createDotGateway({
         },
         { fetchImpl, signal },
       )
+      const current = store.get().upstreamAuth
+      // Concurrent callers can share the OAuth response and its single writeback.
+      if (current !== manual) return current && refreshedLogins.get(manual) === current ? resolved : null
       if (resolved?.refreshed) {
         store.update({
           upstreamAuth: {
@@ -273,10 +269,11 @@ export function createDotGateway({
             expires: resolved.expires || manual.expires || 0,
           },
         })
+        refreshedLogins.set(manual, store.get().upstreamAuth)
       }
       return resolved
     }
-    return null
+    return resolveUpstreamCredential(null)
   }
 
   async function upstreamSummary(signal) {
@@ -412,11 +409,7 @@ export function createDotGateway({
         if (method === "POST" && pathname === "/api/ui/state") {
           const raw = await readReqBody(req)
           const patch = raw ? JSON.parse(raw) : {}
-          const prevMaxCtx = store.get().maxContextWindow !== false
           store.update(patch)
-          if ((store.get().maxContextWindow !== false) !== prevMaxCtx) {
-            sessionManager.standby = []
-          }
           return sendJSON(res, 200, { ok: true, state: store.publicView() })
         }
 
@@ -440,7 +433,6 @@ export function createDotGateway({
               source: "codex-cli",
             },
           })
-          sessionManager.clear()
           if (models.length) store.syncModels(models)
           const rateLimits = await readAccountRateLimits(local, { fetchImpl, signal: reqCtl.signal }).catch(() => null)
           return sendJSON(res, 200, {
@@ -458,7 +450,6 @@ export function createDotGateway({
           const accessToken = String(body.accessToken || "").trim()
           if (!accessToken) {
             store.update({ upstreamAuth: null })
-            sessionManager.clear()
             return sendJSON(res, 200, { ok: true, upstream: await upstreamSummary(reqCtl.signal) })
           }
           const meta = extractTokenMeta(accessToken, "", String(body.accountId || "").trim())
@@ -475,7 +466,6 @@ export function createDotGateway({
           }
           await listLiveModels(cred, { fetchImpl, signal: reqCtl.signal })
           store.update({ upstreamAuth: cred })
-          sessionManager.clear()
           return sendJSON(res, 200, {
             ok: true,
             upstream: await upstreamSummary(reqCtl.signal),
@@ -518,228 +508,84 @@ export function createDotGateway({
         if (method === "POST" && pathname === "/api/ui/models/add") {
           const raw = await readReqBody(req)
           const body = raw ? JSON.parse(raw) : {}
+          if (isImageGenerationModel(body.id)) return sendJSON(res, 400, { error: IMAGE_DISABLED_ERROR.message })
           const entry = store.addCustomModel(body.id, body.displayName)
           return sendJSON(res, 200, { ok: true, model: entry, state: store.publicView() })
         }
 
-        if (method === "POST" && pathname === "/api/ui/detect-protocol") {
-          const raw = await readReqBody(req)
-          const body = raw ? JSON.parse(raw) : {}
+        const streaming = pathname === "/api/ui/test-stream"
+        if (method === "POST" && (streaming || pathname === "/api/ui/detect-protocol")) {
+          const body = JSON.parse((await readReqBody(req)) || "{}")
+          const state = store.get()
+          const preferred = state.models.find(m => m.selected)?.id || "gpt-6.2-sol"
+          const model = stripProviderPrefix(body.model || (streaming ? "gpt-6.2-astra" : preferred))
+          if (isImageGenerationModel(model)) return sendJSON(res, 400, { error: IMAGE_DISABLED_ERROR.message })
           const cred = await getUpstreamCred(reqCtl.signal)
           if (!cred) return sendJSON(res, 401, { error: "未检测到 Codex 上游登录凭据" })
-          const s = store.get()
-          const model = stripProviderPrefix(
-            body.model || s.models.find((m) => m.selected)?.id || "gpt-6.2-sol",
-          )
-          const isImageModel = isImageGenerationModel(model)
-          const probeModel = isImageModel ? resolveImageBackendModel(model) : model
-          const effort = normalizeEffort(body.effort, "low")
-          const defaultTier = normalizeServiceTier(s.defaultServiceTier, null)
-          const rawTier = body.serviceTier !== undefined ? body.serviceTier : body.service_tier
-          const requestedServiceTier = normalizeServiceTier(rawTier, defaultTier)
-          let appliedServiceTier = requestedServiceTier
-          const t0 = Date.now()
-          let ttft = null
-          let firstTextAt = null
-          let lastTextAt = null
-          let text = ""
-          let effectiveModel = probeModel
-          let threadId = ""
-          let usage = null
-          try {
-            for await (const ev of executeAeonChildStream(cred, {
-              model: probeModel,
-              effort,
-              serviceTier: requestedServiceTier,
-              modelContextWindow: s.maxContextWindow !== false ? MAX_MODEL_CONTEXT_WINDOW : null,
-              inputItems: [{ text: { text: "Write a concise 40-word technical explanation of TCP three-way handshake." } }],
-              reasoningSummary: false,
-              warmPool: s.warmThreadPool,
-              sessionManager,
-              fetchImpl,
-              signal: reqCtl.signal,
-            })) {
-              if (ev.type === "thread_ready") {
-                threadId = ev.threadId
-                if ("appliedServiceTier" in ev) appliedServiceTier = ev.appliedServiceTier
-              }
-              if (ev.type === "text_delta") {
-                const now = Date.now()
-                if (ttft === null) ttft = now - t0
-                if (firstTextAt === null) firstTextAt = now
-                lastTextAt = now
-                text += ev.delta
-              }
-              if (ev.type === "agent_message_completed" && !text && ev.text) text = ev.text
-              if (ev.type === "token_usage") usage = ev.usage
-              if (ev.type === "turn_completed") {
-                usage = ev.usage || usage
-                effectiveModel = ev.effectiveModel || effectiveModel
-                if ("serviceTier" in ev) appliedServiceTier = ev.serviceTier
-                if (ev.error) throw new Error(ev.error)
-              }
-            }
-            const totalMs = Date.now() - t0
-            const ttftMs = ttft ?? totalMs
-            const outputTokens = Number(usage?.outputTokens || 0) || (text ? Math.max(1, Math.round(text.length / 3.5)) : 0)
-            const genMs =
-              firstTextAt !== null && lastTextAt !== null && lastTextAt > firstTextAt
-                ? lastTextAt - firstTextAt
-                : Math.max(1, totalMs - ttftMs)
-            const tokensPerSec = outputTokens > 0 && genMs > 0 ? Number((outputTokens / (genMs / 1000)).toFixed(1)) : null
-            store.recordModelTest(model, {
-              ok: true,
-              latencyMs: totalMs,
-              ttftMs,
-              outputTokens,
-              tokensPerSec,
-              effort,
-              serviceTier: appliedServiceTier || "default",
-              text: text.slice(0, 80),
-            })
-            return sendJSON(res, 200, {
-              ok: true,
-              recommendedProtocol: isImageModel ? "images" : "responses",
-              supportedProtocols: isImageModel ? ["images"] : ["responses", "chat", "anthropic"],
-              model: isImageModel ? model : effectiveModel,
-              ...(isImageModel ? { backendModel: effectiveModel } : {}),
-              effort,
-              requestedServiceTier: requestedServiceTier || "default",
-              appliedServiceTier: appliedServiceTier || "default",
-              threadId,
-              ttftMs,
-              latencyMs: totalMs,
-              genMs,
-              outputTokens,
-              tokensPerSec,
-              reply: text,
-              usage,
-              state: store.publicView(),
-            })
-          } catch (err) {
-            store.recordModelTest(model, { ok: false, error: err?.message || String(err), latencyMs: Date.now() - t0 })
-            return sendJSON(res, 502, {
-              ok: false,
-              error: err?.message || String(err),
-              state: store.publicView(),
-            })
+          const effort = clampEffortForModel(model, normalizeEffort(body.effort, streaming ? state.defaultEffort : "low"))
+          const serviceTier = normalizeServiceTier(body.serviceTier ?? body.service_tier,
+            normalizeServiceTier(state.defaultServiceTier, null))
+          const prompt = streaming
+            ? requestToPrompt("responses", {
+                instructions: body.systemPrompt,
+                input: String(body.prompt || "").trim() || "Reply with exactly: PONG",
+              })
+            : "Write a concise 40-word technical explanation of TCP three-way handshake."
+          if (streaming) {
+            res.writeHead(200, corsHeaders(req, {
+              "Content-Type": "application/x-ndjson; charset=utf-8",
+              "Cache-Control": "no-cache, no-transform",
+            }))
           }
-        }
-
-        // Streaming live test console endpoint (NDJSON events with raw Attach frame visibility)
-        if (method === "POST" && pathname === "/api/ui/test-stream") {
-          const raw = await readReqBody(req)
-          const body = raw ? JSON.parse(raw) : {}
-          const cred = await getUpstreamCred(reqCtl.signal)
-          if (!cred) return sendJSON(res, 401, { error: "未检测到 Codex 上游登录凭据" })
-
-          const s = store.get()
-          const model = stripProviderPrefix(body.model || "gpt-6.2-astra")
-          const streamModel = isImageGenerationModel(model) ? resolveImageBackendModel(model) : model
-          const effort = normalizeEffort(body.effort, s.defaultEffort || "max")
-          const defaultTier = normalizeServiceTier(s.defaultServiceTier, null)
-          const rawTier = body.serviceTier !== undefined ? body.serviceTier : body.service_tier
-          const requestedServiceTier = normalizeServiceTier(rawTier, defaultTier)
-          let appliedServiceTier = requestedServiceTier
-          const prompt = String(body.prompt || "Reply with exactly: PONG").trim() || "Reply with exactly: PONG"
-          const reasoningSummary = body.reasoningSummary !== false
-          const warmPool = body.warmPool !== false
-
-          res.writeHead(200, corsHeaders(req, {
-            "Content-Type": "application/x-ndjson; charset=utf-8",
-            "Cache-Control": "no-cache, no-transform",
-            Connection: "keep-alive",
-          }))
-
-          const writeLine = (obj) => {
-            if (!res.writableEnded) res.write(`${JSON.stringify(obj)}\n`)
+          const start = Date.now()
+          const writeLine = event => {
+            if (streaming && !res.writableEnded) res.write(JSON.stringify({ ...event, elapsedMs: Date.now() - start }) + "\n")
           }
-
-          const t0 = Date.now()
-          let ttft = null
-          let text = ""
-          let reasoning = ""
-          let usage = null
-          let effectiveModel = streamModel
-
+          let firstTextAt
+          let lastTextAt
+          const onDelta = delta => {
+            lastTextAt = Date.now()
+            firstTextAt ??= lastTextAt
+            writeLine({ type: "text_delta", delta })
+          }
+          // Each probe gets its own thread, isolated from ongoing conversations.
+          const client = orbitClient ?? new OrbitClient(cred, {
+            effort, serviceTier,
+            contextWindow: state.maxContextWindow !== false ? MAX_MODEL_CONTEXT_WINDOW : null,
+          })
           try {
-            for await (const ev of executeAeonChildStream(cred, {
-              model: streamModel,
-              effort,
-              serviceTier: requestedServiceTier,
-              modelContextWindow: s.maxContextWindow !== false ? MAX_MODEL_CONTEXT_WINDOW : null,
-              inputItems: [{ text: { text: prompt } }],
-              developerInstructions: body.systemPrompt ? String(body.systemPrompt) : undefined,
-              reasoningSummary,
-              warmPool,
-              sessionManager,
-              fetchImpl,
-              signal: reqCtl.signal,
-              onDebugEvent(env) {
-                const notif = env?.result?.notification
-                const kind = notif ? Object.keys(notif)[0] : Object.keys(env || {})[0] || "envelope"
-                writeLine({
-                  type: "raw_frame",
-                  elapsedMs: Date.now() - t0,
-                  kind,
-                  preview: JSON.stringify(env).slice(0, 420),
-                })
-              },
-            })) {
-              if (ev.type === "thread_ready" && "appliedServiceTier" in ev) {
-                appliedServiceTier = ev.appliedServiceTier
-              } else if (ev.type === "text_delta") {
-                if (ttft === null) ttft = Date.now() - t0
-                text += ev.delta
-              } else if (ev.type === "reasoning_summary_delta" || ev.type === "reasoning_delta") {
-                if (ttft === null) ttft = Date.now() - t0
-                reasoning += ev.delta
-              } else if (ev.type === "agent_message_completed" && !text && ev.text) {
-                text = ev.text
-              } else if (ev.type === "token_usage") {
-                usage = ev.usage
-              } else if (ev.type === "turn_completed") {
-                usage = ev.usage || usage
-                effectiveModel = ev.effectiveModel || effectiveModel
-                if ("serviceTier" in ev) appliedServiceTier = ev.serviceTier
-              }
-              writeLine({ ...ev, elapsedMs: Date.now() - t0 })
+            const parsed = { model, protocol: "responses", explicitEffort: !!body.effort, requestedEffort: body.effort }
+            const signal = reqCtl.signal
+            const { text } = await diagnose(streaming ? "流式测速" : "协议检测", parsed, "Orbit 文本", effort, signal,
+              () => client.chat({ model, prompt, signal, onDelta }))
+            if (firstTextAt == null && text) onDelta(text)
+            const latencyMs = Date.now() - start
+            const ttftMs = firstTextAt == null ? latencyMs : firstTextAt - start
+            const genMs = lastTextAt - firstTextAt || latencyMs - ttftMs
+            const outputTokens = text ? Math.max(1, Math.round(text.length / 3.5)) : 0
+            const tokensPerSec = genMs > 0 ? Number((outputTokens * 1000 / genMs).toFixed(1)) : null
+            const result = {
+              ok: true, transport: "orbit", model, effort, serviceTier: serviceTier || "default",
+              latencyMs, ttftMs, genMs, outputTokens, tokensPerSec, estimated: true, usage: null,
             }
-            const totalMs = Date.now() - t0
-            const ttftMs = ttft ?? totalMs
-            const outputTokens = Number(usage?.outputTokens || 0) || (text ? Math.max(1, Math.round(text.length / 3.5)) : 0)
-            const genMs = Math.max(1, totalMs - ttftMs)
-            const tokensPerSec = outputTokens > 0 && genMs > 0 ? Number((outputTokens / (genMs / 1000)).toFixed(1)) : null
-            store.recordModelTest(model, {
-              ok: true,
-              latencyMs: totalMs,
-              ttftMs,
-              outputTokens,
-              tokensPerSec,
-              effort,
-              text: text.slice(0, 80),
-            })
-            if (usage) store.recordUsage(effectiveModel, usage)
-            writeLine({
-              type: "summary",
-              ok: true,
-              model: effectiveModel,
-              effort,
-              serviceTier: appliedServiceTier || "default",
-              ttftMs,
-              latencyMs: totalMs,
-              outputTokens,
-              tokensPerSec,
-              text,
-              reasoning,
-              usage,
-            })
+            store.recordModelTest(model, { ...result, text: text.slice(0, 80) })
+            if (!streaming) {
+              return sendJSON(res, 200, {
+                ...result, recommendedProtocol: "responses", supportedProtocols: ["responses", "chat", "anthropic"],
+                requestedServiceTier: result.serviceTier, appliedServiceTier: null,
+                threadId: client.threadId || "", reply: text, state: store.publicView(),
+              })
+            }
+            writeLine({ type: "turn_completed", effectiveModel: model })
+            writeLine({ type: "summary", ...result, text, reasoning: "" })
           } catch (err) {
-            const totalMs = Date.now() - t0
-            store.recordModelTest(model, { ok: false, error: err?.message || String(err), latencyMs: totalMs })
-            writeLine({ type: "error", message: err?.message || String(err), elapsedMs: totalMs })
+            const error = err?.message || String(err)
+            store.recordModelTest(model, { ok: false, error, latencyMs: Date.now() - start })
+            if (!streaming) return sendJSON(res, 502, { ok: false, error, state: store.publicView() })
+            writeLine({ type: "error", message: error })
           } finally {
-            if (!res.writableEnded) res.end()
+            if (!orbitClient) client.close()
+            if (streaming && !res.writableEnded) res.end()
           }
           return
         }
@@ -757,6 +603,10 @@ export function createDotGateway({
         return sendJSON(res, 401, { error: { message: "Invalid ChatGPT Dot caller API key", type: "authentication_error" } })
       }
 
+      if (method === "POST" && /^\/(?:v1\/)?images\/(?:generations|edits)\/?$/i.test(pathname)) {
+        return sendJSON(res, 400, { error: IMAGE_DISABLED_ERROR }, req)
+      }
+
       const cred = await getUpstreamCred(reqCtl.signal)
       if (!cred) {
         return sendJSON(res, 401, {
@@ -768,9 +618,8 @@ export function createDotGateway({
       }
 
       // Behind the caller-key gate: Orbit call stats only, never Codex 5h/7d quota.
-      const orbitOn = resolveOrbitMode(typeof orbitMode === "boolean" ? orbitMode : store.get().orbitMode)
       if (method === "GET" && pathname === "/v1/dot/usage") {
-        return sendJSON(res, 200, { transport: orbitOn ? "orbit" : "aeon_child", orbit: getOrbitStats() }, req)
+        return sendJSON(res, 200, { transport: "orbit", orbit: getOrbitStats() }, req)
       }
 
       if (method === "GET" && (pathname === "/v1/models" || pathname === "/models")) {
@@ -778,7 +627,7 @@ export function createDotGateway({
         if (live.length) store.syncModels(live)
         const s = store.get()
         const selected = s.models.filter((m) => m.selected)
-        const list = selected.length ? selected : s.models.length ? s.models : [...DEFAULT_MODELS, ...DEFAULT_IMAGE_MODELS]
+        const list = selected.length ? selected : s.models.length ? s.models : DEFAULT_MODELS
         return sendJSON(res, 200, buildModelsListResponse(list, { maxContextWindow: s.maxContextWindow !== false }))
       }
 
@@ -790,52 +639,6 @@ export function createDotGateway({
             code: "unsupported_endpoint",
           },
         }, req)
-      }
-
-      if (
-        method === "POST" &&
-        (pathname === "/v1/images/generations" ||
-          pathname === "/images/generations" ||
-          pathname === "/v1/images/edits" ||
-          pathname === "/images/edits")
-      ) {
-        const isEdit = pathname.endsWith("/images/edits")
-        const rawBuf = await readReqBodyBuffer(req, 64 * 1024 * 1024)
-        const contentType = String(req.headers["content-type"] || "")
-        let imgReq
-        try {
-          imgReq = await parseImageRequestPayload({ contentType, rawBody: rawBuf, isEdit })
-        } catch (err) {
-          const info = classifyProtocolError("chat", err)
-          return sendJSON(res, info.httpStatus, {
-            error: {
-              message: info.message,
-              type: info.type,
-              code: info.code,
-              ...(info.param ? { param: info.param } : {}),
-            },
-          })
-        }
-        const s = store.get()
-        const serviceTier = normalizeServiceTier(
-          req.headers["x-codex-service-tier"],
-          normalizeServiceTier(s.defaultServiceTier, null),
-        )
-        const backendModel = String(req.headers["x-codex-image-backend"] || "").trim()
-        const imageRoute = String(req.headers["x-codex-image-route"] || "auto").trim()
-        const webRes = await executeImageGenerationRequest(imgReq, cred, {
-          sessionManager,
-          fetchImpl,
-          signal: reqCtl.signal,
-          serviceTier,
-          backendModel,
-          imageRoute,
-          onComplete({ model, usage }) {
-            if (usage) store.recordUsage(model, usage)
-          },
-        })
-        await pipeWebResponse(webRes, res, req)
-        return
       }
 
       if (
@@ -875,61 +678,39 @@ export function createDotGateway({
         else parsed = parseChatRequest(body, defaults)
 
         const proto = pathname.endsWith("/responses") ? "responses" : pathname.endsWith("/messages") ? "anthropic" : "chat"
-        if (orbitOn) {
-          const fallback = typeof orbitLegacyFallback === "boolean" ? orbitLegacyFallback : Boolean(s.orbitLegacyFallback)
-          const route = orbitRoute(proto, body, fallback)
-          const useConfiguredEffort = parsed.explicitEffort || ["ultra", "persistent"].includes(s.defaultEffort)
-          const directEffort = useConfiguredEffort ? parsed.effort : undefined
-          if (route.native) {
-            let configuredRoot = orbitToolsRoot
-            if (!configuredRoot) {
-              try {
-                configuredRoot = defaultOrbitWorkspaceRoot()
-              } catch {}
-            }
-            const root = resolveOrbitToolsRoot(body, configuredRoot)
-            const orbitRes = await diagnose("直连", parsed, "Orbit 工具", resolveNativeEffort(body, directEffort), reqCtl.signal,
-              () => executeOrbitNativeResponse({
-                body,
-                orbitOptions: { effort: directEffort },
-                root,
-                signal: reqCtl.signal,
-              }))
-            await pipeWebResponse(orbitRes, res, req)
-            return
-          }
-          if (route.text) {
-            const textEffort = directEffort ?? clampEffortForModel(parsed.model, resolveOrbitEffort(orbitEffort ?? s.orbitEffort))
-            const orbitRes = await diagnose("直连", parsed, "Orbit 文本", textEffort, reqCtl.signal,
-              onComplete => executeOrbitRequest({
-                protocol: proto, body, cred, client: orbitClient, signal: reqCtl.signal,
-                effort: textEffort, onComplete,
-              }))
-            await pipeWebResponse(orbitRes, res, req)
-            return
-          }
-          if (route.blocked) {
-            const blocked = await diagnose("直连", parsed, "Orbit 拦截", null, reqCtl.signal,
-              () => Response.json(route.blocked, { status: 400 }))
-            await pipeWebResponse(blocked, res, req)
-            return
-          }
+        const route = orbitRoute(proto, body, parsed.outputSchemaError)
+        if (route.blocked) {
+          const blocked = await diagnose("直连", parsed, "Orbit 拦截", null, reqCtl.signal,
+            () => Response.json(route.blocked, { status: 400 }))
+          return await pipeWebResponse(blocked, res, req)
         }
-
-        const webRes = await diagnose("直连", parsed, "Aeon", parsed.effort, reqCtl.signal,
-          onComplete => executeProtocolRequest(parsed, cred, {
-            warmPool: s.warmThreadPool !== false,
-            sessionManager,
-            fetchImpl,
-            signal: reqCtl.signal,
-            imageRoute: String(req.headers["x-codex-image-route"] || "auto").trim(),
-            onComplete(result) {
-              onComplete(result)
-              const { model, usage } = result
-              if (usage) store.recordUsage(model, usage)
-            },
+        const useConfiguredEffort = parsed.explicitEffort || ["ultra", "persistent"].includes(s.defaultEffort)
+        const directEffort = useConfiguredEffort ? parsed.effort : undefined
+        if (route.native) {
+          let configuredRoot = orbitToolsRoot
+          if (!configuredRoot) {
+            try {
+              configuredRoot = defaultOrbitWorkspaceRoot()
+            } catch {}
+          }
+          const root = resolveOrbitToolsRoot(body, configuredRoot)
+          const orbitRes = await diagnose("直连", parsed, "Orbit 工具", resolveNativeEffort(body, directEffort), reqCtl.signal,
+            () => executeOrbitNativeResponse({
+              body, cred,
+              orbitOptions: { effort: directEffort, serviceTier: parsed.serviceTier, contextWindow: parsed.modelContextWindow },
+              root,
+              signal: reqCtl.signal,
+            }))
+          await pipeWebResponse(orbitRes, res, req)
+          return
+        }
+        const textEffort = directEffort ?? clampEffortForModel(parsed.model, resolveOrbitEffort(orbitEffort ?? s.orbitEffort))
+        const orbitRes = await diagnose("直连", parsed, "Orbit 文本", textEffort, reqCtl.signal,
+          onComplete => executeOrbitRequest({
+            protocol: proto, body, cred, client: orbitClient, signal: reqCtl.signal,
+            effort: textEffort, serviceTier: parsed.serviceTier, contextWindow: parsed.modelContextWindow, onComplete,
           }))
-        await pipeWebResponse(webRes, res, req)
+        await pipeWebResponse(orbitRes, res, req)
         return
       }
 

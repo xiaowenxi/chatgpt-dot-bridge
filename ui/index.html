@@ -1218,7 +1218,7 @@
       </div>
 
       <div class="header-right">
-        <span id="enabledStateText" class="state-label">已启用</span>
+        <span id="enabledStateText" class="state-label">仅用 Orbit</span>
         <label class="switch" title="启用或停用 ChatGPT Dot 本地网关">
           <input id="enabledToggle" type="checkbox" checked>
           <span class="slider"></span>
@@ -1251,14 +1251,14 @@
         <div id="quotaStrip" class="quota-strip" hidden>
           <div class="quota-item">
             <div class="quota-head">
-              <span>5 小时额度</span>
+              <span>Codex 5 小时额度</span>
               <span id="quota5hVal" class="quota-val">—</span>
             </div>
             <div class="quota-bar"><i id="quota5hBar" style="width:0%"></i></div>
           </div>
           <div class="quota-item">
             <div class="quota-head">
-              <span>7 天额度</span>
+              <span>Codex 7 天额度</span>
               <span id="quota7dVal" class="quota-val">—</span>
             </div>
             <div class="quota-bar"><i id="quota7dBar" style="width:0%"></i></div>
@@ -1285,7 +1285,7 @@
                 <button type="button" data-tier="flex">Flex</button>
               </div>
             </div>
-            <div id="serviceTierHint" class="pref-note">标准速度，不额外消耗额度。</div>
+            <div id="serviceTierHint" class="pref-note">使用 Orbit 标准速度。</div>
           </div>
 
           <div class="pref-item">
@@ -1710,13 +1710,13 @@
     }
     const hint = $("serviceTierHint")
     if (tier === "ultrafast") {
-      hint.textContent = "最高速度档，不支持的模型会自动回落到标准档。"
+      hint.textContent = "向 Orbit 请求 Ultra Fast 档位。"
     } else if (tier === "fast") {
-      hint.textContent = "提速约 1.5–2 倍，部分模型会稍微多消耗一点额度。"
+      hint.textContent = "向 Orbit 请求 Fast 档位。"
     } else if (tier === "flex") {
       hint.textContent = "低优先级弹性档位，适合不急的后台任务。"
     } else {
-      hint.textContent = "标准速度，不额外消耗额度。"
+      hint.textContent = "使用 Orbit 标准速度。"
     }
   }
 
@@ -1764,7 +1764,7 @@
     $("topIcon").src = appState.icon
     $("addrText").textContent = `127.0.0.1:${appState.port}`
     $("enabledToggle").checked = !!appState.enabled
-    $("enabledStateText").textContent = appState.enabled ? "已启用" : "已停用"
+    $("enabledStateText").textContent = appState.enabled ? "仅用 Orbit" : "网关已停用"
     $("nameInput").value = appState.name
     $("idInput").value = appState.id
     $("idHint").textContent = appState.id
@@ -2003,7 +2003,7 @@
       let badge = ""
       if (m.lastTest) {
         if (m.lastTest.ok) {
-          const tpsTxt = m.lastTest.tokensPerSec ? `${m.lastTest.tokensPerSec} tok/s · ` : ""
+          const tpsTxt = m.lastTest.tokensPerSec ? `约 ${m.lastTest.tokensPerSec} tok/s · ` : ""
           badge = `<span class="chip-lat ok">${tpsTxt}${(m.lastTest.latencyMs / 1000).toFixed(1)}s</span>`
           chip.title = `${m.id} · ${tpsTxt}首字 ${m.lastTest.ttftMs ?? m.lastTest.latencyMs}ms / 总耗时 ${m.lastTest.latencyMs}ms`
         } else {
@@ -2078,14 +2078,11 @@
       })
       appState = r.state
       renderModels()
-      const tierNote =
-        r.requestedServiceTier && r.requestedServiceTier !== "default" && r.appliedServiceTier === "default"
-          ? `${tierLabel(r.appliedServiceTier)}（已回退）`
-          : tierLabel(r.appliedServiceTier)
-      const tpsNote = r.tokensPerSec ? ` · ${r.tokensPerSec} tok/s` : ""
+      const tierNote = `请求档位 ${tierLabel(r.requestedServiceTier)}`
+      const tpsNote = r.tokensPerSec ? ` · 约 ${r.tokensPerSec} tok/s` : ""
       setBanner(
         "ok",
-        `已连通 · ${r.model} · ${tierNote}${tpsNote} · 首字 ${r.ttftMs}ms / 总耗时 ${r.latencyMs}ms`,
+        `Orbit 已连通 · ${r.model} · ${tierNote}${tpsNote} · 首字 ${r.ttftMs}ms / 总耗时 ${r.latencyMs}ms`,
       )
     } catch (err) {
       if (err?.data?.state) {
@@ -2127,7 +2124,7 @@
   $("baseUrlInput").addEventListener("input", updateDirtyState)
 
   $("enabledToggle").addEventListener("change", () => {
-    $("enabledStateText").textContent = $("enabledToggle").checked ? "已启用" : "已停用"
+    $("enabledStateText").textContent = $("enabledToggle").checked ? "仅用 Orbit" : "网关已停用"
     saveState().catch((e) => toast(`保存失败：${e.message}`))
   })
 
@@ -2274,7 +2271,7 @@
       }
       const avgTps =
         tpsList.length > 0
-          ? ` · 平均 ${(tpsList.reduce((a, b) => a + b, 0) / tpsList.length).toFixed(1)} tok/s`
+          ? ` · 平均约 ${(tpsList.reduce((a, b) => a + b, 0) / tpsList.length).toFixed(1)} tok/s`
           : ""
       setBanner(
         okCount === selected.length ? "ok" : "err",

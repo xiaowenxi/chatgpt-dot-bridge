@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import http from "node:http";
 import { WebSocketServer } from "ws";
+import { createCredentialResolver } from "../lib/auth.mjs";
 import {
   collectContinuationInput,
   collectTurnToolOutputs,
@@ -13,20 +14,22 @@ import {
 import { executeOrbitNativeResponse } from "../lib/orbit-native-sidecar.mjs";
 import { classifyProtocolError } from "../lib/translator.mjs";
 
-async function startIsolatedPair(t, onOrbitMessage, { collectMs = 20 } = {}) {
+async function startIsolatedPair(t, onOrbitMessage, { collectMs = 20, resolveCredential } = {}) {
   const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
   await once(wss, "listening");
   const wsPort = wss.address().port;
 
   const state = {
     peers: [],
+    accounts: [],
     rpcs: [],
     toolReplies: [],
     turnAddCount: 0,
     turnSeq: 0,
   };
 
-  wss.on("connection", peer => {
+  wss.on("connection", (peer, request) => {
+    state.accounts.push(request.headers["chatgpt-account-id"]);
     state.peers.push(peer);
     const send = msg => peer.send(JSON.stringify(msg));
     peer.on("message", raw => {
@@ -58,6 +61,7 @@ async function startIsolatedPair(t, onOrbitMessage, { collectMs = 20 } = {}) {
   const store = createSessionStore();
   const server = createSidecarServer({
     sweepIntervalMs: 0,
+    resolveCredential,
     wsUrl: `ws://127.0.0.1:${wsPort}`,
     collectMs,
     store,
@@ -76,7 +80,7 @@ async function startIsolatedPair(t, onOrbitMessage, { collectMs = 20 } = {}) {
   return { httpPort, wsPort, store, state };
 }
 
-function postJson(port, body) {
+function postJson(port, body, ticket = "test") {
   return new Promise((resolve, reject) => {
     const data = JSON.stringify(body);
     const req = http.request({
@@ -87,6 +91,7 @@ function postJson(port, body) {
       headers: {
         "Content-Type": "application/json",
         "Content-Length": Buffer.byteLength(data),
+        "x-orbit-ticket": ticket,
       },
     }, res => {
       const chunks = [];
@@ -389,7 +394,7 @@ for (const stream of [false, true]) {
       await executeOrbitNativeResponse({
         body: retryBody,
         root: "/tmp",
-        port: httpPort,
+        connect: async () => ({ targetPort: httpPort, ticket: "local-test" }),
         log: () => {},
       });
     } catch (err) {
@@ -572,4 +577,116 @@ test("Requirement 1 (same-turnId steer): follow-up reusing the same Orbit turnId
   });
   assert.equal(r2.status, 200);
   assert.equal(r2.json.output_text, "steered_ok");
+});
+
+function startSameCallPair(t, credentials) {
+  return startIsolatedPair(t, ({ kind, msg, turnId, send, peer, state }) => {
+    if (kind === "turn") {
+      send({ id: msg.id, result: { turn: { id: turnId } } });
+      send({ id: 100, method: "item/tool/call", params: {
+        turnId, callId: "same", tool: "local__exec_command", arguments: { cmd: "echo ok" },
+      } });
+      return;
+    }
+    const index = state.peers.indexOf(peer);
+    const id = "turn_" + (index + 1);
+    send({ method: "item/completed", params: {
+      turnId: id, item: { type: "agentMessage", text: "response-" + state.accounts[index] },
+    } });
+    send({ method: "turn/completed", params: { turn: { id } } });
+  }, { resolveCredential: ticket => credentials[ticket] });
+}
+
+test("same call ID stays scoped to its account and user after a token rotation", async t => {
+  const { httpPort, state } = await startSameCallPair(t, {
+    first: { accountId: "A", userId: "alice", accessToken: "test-1" },
+    rotated: { accountId: "A", userId: "alice", accessToken: "test-2" },
+    second: { accountId: "B", userId: "alice", accessToken: "test-3" },
+    other: { accountId: "A", userId: "bob", accessToken: "test-4" },
+  });
+  const model = "gpt-6.3-astra";
+  const start = { model, tools: BASE_TOOLS, input: "ping" };
+  const first = await postJson(httpPort, start, "first");
+  const second = await postJson(httpPort, start, "second");
+  assert.deepEqual(state.accounts, ["A", "B"]);
+  assert.match(first.json.id, /^resp_orbit_tool_/);
+  const output = { model, input: [{ type: "function_call_output", call_id: "same", output: "ok" }] };
+  const withPrevious = { ...output, previous_response_id: first.json.id };
+  for (const ticket of ["other", "second"]) {
+    const denied = await postJson(httpPort, withPrevious, ticket);
+    assert.equal(denied.status, 409);
+    assert.equal(denied.json.error.code, "orbit_session_missing");
+  }
+  assert.equal((await postJson(httpPort, output, "other")).status, 409);
+  assert.equal((await postJson(httpPort, output, "unknown")).status, 401);
+  assert.equal(state.toolReplies.length, 0);
+  const resumed = await postJson(httpPort, withPrevious, "rotated");
+  assert.equal(resumed.json.output_text, "response-A");
+  const other = await postJson(httpPort, output, "second");
+  assert.equal(other.json.output_text, "response-B");
+  assert.equal(state.toolReplies.length, 2);
+  assert.equal(state.turnAddCount, 2);
+});
+
+for (const metadata of [{ accountId: "shared" }, { userId: "alice" }, {}]) {
+  test(`verified OAuth rotation resumes tools once with ${JSON.stringify(metadata)}`, async t => {
+    const resolve = createCredentialResolver();
+    const stored = { type: "oauth", access: "old", refresh: crypto.randomUUID(), metadata };
+    const credentials = { first: await resolve(stored) };
+    const { httpPort, state } = await startSameCallPair(t, credentials);
+    const model = "gpt-6.3-astra";
+    const first = await postJson(httpPort, { model, tools: BASE_TOOLS, input: "ping" }, "first");
+    assert.equal(first.status, 200);
+    const input = [{ type: "function_call_output", call_id: "same", output: "ok" }];
+    const output = { model, previous_response_id: first.json.id, input };
+
+    const rotated = await resolve({ ...stored, expires: Date.now() - 1 }, {
+      fetchImpl: async () => Response.json({ access_token: "new", refresh_token: "next" }),
+    });
+    assert.equal(rotated.accessToken, "new");
+    const saved = { ...stored, access: rotated.accessToken, refresh: rotated.refreshToken };
+    credentials.saved = await resolve(saved);
+    assert.equal(credentials.saved.loginId, rotated.loginId);
+    const otherLogin = createCredentialResolver();
+    credentials.replaced = await otherLogin({ ...saved, access: "unverified" });
+    credentials.switched = await otherLogin({ ...saved, metadata: { accountId: "shared", userId: "bob" } });
+    credentials.relogin = await otherLogin(saved);
+    for (const ticket of ["replaced", "switched", "relogin"]) {
+      const denied = await postJson(httpPort, output, ticket);
+      assert.equal(denied.status, 409);
+      assert.match(denied.json.error.message, /核实工具是否已执行/);
+      assert.equal((await postJson(httpPort, { model, input }, ticket)).status, 409);
+    }
+    assert.equal(state.toolReplies.length, 0);
+    const resumed = await postJson(httpPort, output, "saved");
+    assert.equal(resumed.status, 200);
+    assert.equal(state.turnAddCount, 1);
+    assert.equal(state.toolReplies.length, 1);
+  });
+}
+
+test("sign-out, unverified replacement and identity conflicts break OAuth continuity", async () => {
+  const resolve = createCredentialResolver();
+  const stored = { type: "oauth", access: "opaque", refresh: crypto.randomUUID(), metadata: { accountId: "shared" } };
+  const first = await resolve(stored);
+  const replaced = await resolve({ ...stored, access: "other" });
+  assert.notEqual(replaced.loginId, first.loginId);
+  const restored = await resolve(stored);
+  assert.notEqual(restored.loginId, first.loginId);
+  const pending = Promise.withResolvers();
+  const refreshing = resolve(stored, { forceRefresh: true, fetchImpl: () => pending.promise });
+  assert.equal(await resolve(null), null);
+  const signedIn = await resolve(stored);
+  assert.notEqual(signedIn.loginId, restored.loginId);
+  pending.resolve(Response.json({ access_token: "late" }));
+  assert.equal(await refreshing, null);
+  assert.equal((await resolve(stored)).loginId, signedIn.loginId);
+
+  for (const payload of [{ account_id: "different" }, { sub: "bob" }]) {
+    const token = "x." + Buffer.from(JSON.stringify(payload)).toString("base64url") + ".sig";
+    const metadata = { accountId: "shared", userId: "alice" };
+    await assert.rejects(resolve({ ...stored, metadata, refresh: crypto.randomUUID() }, {
+      forceRefresh: true, fetchImpl: async () => Response.json({ access_token: token }),
+    }), { httpStatus: 401 });
+  }
 });

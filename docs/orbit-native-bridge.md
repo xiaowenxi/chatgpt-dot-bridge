@@ -19,13 +19,14 @@ Client / Codex
 
 - 支持 `ORBIT_NATIVE_MODELS` 全部 9 个 Dot 模型（`gpt-6.3-astra`、`gpt-6.2-sol`、`gpt-6.2-astra`、`gpt-6.1-terra`、`gpt-6.1-sol`、`gpt-6-sol`、`gpt-6-luna`、`gpt-6-astra`、`gpt-5.6-luna`）。
 - 纯文本请求走原有 Orbit 文本路径；Responses 请求带工具或图片时走原生工具桥。
-- `orbit_legacy_fallback` 默认关闭，阻止未支持的请求静默回退 `aeon_child` 消耗 Codex 额度。
+- 模型请求仅走 Orbit。回传工具结果可省略工具声明。使用原账号与模型续接，工具会话丢失时返回 409。
+- 插件通过私有管道向子进程传递当前请求凭证，HTTP 只带一次性票据。单独从命令行启动工具服务时使用本机 Codex 登录。
 - 透传 `service_tier`、872K 上下文窗口（`model_context_window`）、推理强度（含 `max_effort` 默认档）与推理摘要（轮次完成时输出 `reasoning` 项及 `response.reasoning_summary_*` 事件）。
 - 工作目录优先从请求的 `<cwd>` 或 `CHATGPT_DOT_ORBIT_ROOT` 解析，未提供且开启 `orbit_default_workspace` 时兜底使用插件专用空目录，通过 `x-orbit-root-b64` 传给 sidecar。
 
 ## 端口与会话清理
 
-- 默认监听 `127.0.0.1:14332`，可通过环境变量 `CHATGPT_DOT_ORBIT_NATIVE_PORT`（或 CLI `--port`）覆盖。
+- 默认监听 `127.0.0.1:14332`，可通过环境变量 `CHATGPT_DOT_ORBIT_NATIVE_PORT`（或 CLI `--port`）覆盖。插件启动的子进程遇到端口占用时会选择其他空闲本机端口。
 - 空闲会话自动清理：默认空闲超时 `30` 分钟（`CHATGPT_DOT_ORBIT_SESSION_TTL_MS` / `--session-ttl-ms`）、最大并发缓存会话数 `64`（`CHATGPT_DOT_ORBIT_MAX_SESSIONS` / `--max-sessions`）；正在处理请求的会话不会被误清，已断开的会话立即回收 WebSocket 与 `response_id`/`call_id` 索引。
 
 ## 工具和 MCP

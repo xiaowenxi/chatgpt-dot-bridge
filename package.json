@@ -1,6 +1,6 @@
 {
   "name": "chatgpt-dot-bridge",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Unofficial Magpie plugin for ChatGPT Dot using your ChatGPT (Codex) login, with a local OpenAI/Anthropic gateway and test console.",
   "type": "module",
   "main": "./opencode.mjs",
@@ -38,15 +38,14 @@
     "dot",
     "codex-aeon",
     "codex",
-    "aeon_child",
     "openai-responses"
   ],
   "license": "MIT",
   "magpie": {
     "name": "ChatGPT Dot",
     "summary": {
-      "en": "Unofficial Magpie plugin for ChatGPT Dot using your own ChatGPT (Codex) login, with OpenAI/Anthropic support, quota view, Fast/Ultra Fast tiers, and a local gateway + test console on 127.0.0.1:14326. Shares your Codex 5h/7d plan limits; use at your own account risk.",
-      "zh": "非官方 ChatGPT Dot 插件：用你自己的 ChatGPT（Codex）账号在 Magpie 里调用 ChatGPT Dot 模型，支持 OpenAI/Anthropic 接口、额度查看、Fast/Ultra Fast 档位，并带 127.0.0.1:14326 本地网关与测试台。与 Codex 共用 5h/7d 额度，账号风险自负。"
+      "en": "Unofficial ChatGPT Dot plugin. Model requests and console tests use Orbit only. Use Responses for image input and tools. Image generation and editing are paused. Check official account meters for usage.",
+      "zh": "非官方 ChatGPT Dot 插件。模型请求和控制台测试仅走 Orbit。Responses 支持读图和工具调用，独立生图、改图暂停。额度以官方账号读数为准。"
     },
     "page": {
       "title": "ChatGPT Dot",
@@ -95,11 +94,11 @@
   "author": "DaBinBinah",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/DaBinBinah/chatgpt-dot-bridge.git"
+    "url": "git+https://github.com/xiaowenxi/chatgpt-dot-bridge.git"
   },
-  "homepage": "https://github.com/DaBinBinah/chatgpt-dot-bridge#readme",
+  "homepage": "https://github.com/xiaowenxi/chatgpt-dot-bridge/tree/feat/orbit-multimodel#readme",
   "bugs": {
-    "url": "https://github.com/DaBinBinah/chatgpt-dot-bridge/issues"
+    "url": "https://github.com/xiaowenxi/chatgpt-dot-bridge/issues"
   },
   "dependencies": {
     "ws": "^8.23.2"

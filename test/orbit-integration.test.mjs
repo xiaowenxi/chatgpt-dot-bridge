@@ -3,13 +3,12 @@ import assert from "node:assert/strict";
 import { CodexAeonPlugin } from "../index.mjs";
 import {
   executeOrbitRequest,
-  requestNeedsLegacy,
-  resolveOrbitMode,
+  nonTextInput,
 } from "../lib/orbit-client.mjs";
 
-test("tool declarations and media parts select the legacy transport", () => {
+test("tool declarations and media parts require non-text handling", () => {
   for (const key of ["tools", "functions"]) {
-    assert.equal(requestNeedsLegacy("chat", { [key]: [{ name: "lookup" }] }), "tools");
+    assert.equal(nonTextInput("chat", { [key]: [{ name: "lookup" }] }), "tools");
   }
 
   for (const [protocol, type] of [
@@ -22,39 +21,19 @@ test("tool declarations and media parts select the legacy transport", () => {
   ]) {
     const key = protocol === "responses" ? "input" : "messages";
     const part = { type };
-    assert.equal(requestNeedsLegacy(protocol, {
+    const reason = ["input_file", "file", "document"].includes(type) ? "files" : "images";
+    assert.equal(nonTextInput(protocol, {
       [key]: [{ role: "user", content: [{ type: "text", text: "describe" }, part] }],
-    }), "images");
+    }), reason);
     if (protocol === "responses") {
-      assert.equal(requestNeedsLegacy(protocol, { input: [part] }), "images");
+      assert.equal(nonTextInput(protocol, { input: [part] }), reason);
     }
   }
 
-  assert.equal(requestNeedsLegacy("chat", {
+  assert.equal(nonTextInput("chat", {
     tools: [], messages: [{ role: "user", content: "ping" }],
   }), "");
-  assert.equal(requestNeedsLegacy("responses", { input: "ping" }), "");
-});
-
-test("Orbit mode uses the boolean option, then the environment, and defaults on", () => {
-  const previous = process.env.CHATGPT_DOT_ORBIT_MODE;
-  try {
-    for (const value of ["0", "false"]) {
-      process.env.CHATGPT_DOT_ORBIT_MODE = value;
-      assert.equal(resolveOrbitMode(undefined), false);
-      assert.equal(resolveOrbitMode(true), true);
-    }
-    for (const value of ["1", "true"]) {
-      process.env.CHATGPT_DOT_ORBIT_MODE = value;
-      assert.equal(resolveOrbitMode(undefined), true);
-      assert.equal(resolveOrbitMode(false), false);
-    }
-    delete process.env.CHATGPT_DOT_ORBIT_MODE;
-    assert.equal(resolveOrbitMode(undefined), true);
-  } finally {
-    if (previous === undefined) delete process.env.CHATGPT_DOT_ORBIT_MODE;
-    else process.env.CHATGPT_DOT_ORBIT_MODE = previous;
-  }
+  assert.equal(nonTextInput("responses", { input: "ping" }), "");
 });
 
 test("Orbit usage returns empty quota windows without fetching rate limits", async t => {
@@ -68,7 +47,7 @@ test("Orbit usage returns empty quota windows without fetching rate limits", asy
     "c2ln",
   ].join(".");
   const hooks = await CodexAeonPlugin({
-    magpie: { option: (_id, key) => key === "orbit_mode" ? true : undefined },
+    magpie: { option: (_id, key) => key === "orbit_mode" ? false : undefined },
   }, { localProxy: false });
   const fetchMock = t.mock.method(globalThis, "fetch", () => {
     throw new Error("Unexpected fetch during Orbit usage lookup");

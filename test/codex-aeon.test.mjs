@@ -4,14 +4,13 @@ import os from "node:os"
 import path from "node:path"
 import fs from "node:fs"
 import http from "node:http"
-import { DEFAULT_MODELS, DEFAULT_IMAGE_MODELS, MAX_MODEL_CONTEXT_WINDOW, CHATGPT_CODEX_IMAGES_GEN_URL, CHATGPT_CODEX_IMAGES_EDIT_URL, isImageGenerationModel, toMagpieServiceTiers, normalizeEffort, clampEffortForModel, mapThinkingBudgetToEffort, normalizeModelContextWindow, normalizeServiceTier, stripProviderPrefix, RPC_METHODS } from "../lib/constants.mjs"
+import { DEFAULT_MODELS, MAX_MODEL_CONTEXT_WINDOW, toMagpieServiceTiers, normalizeEffort, clampEffortForModel, mapThinkingBudgetToEffort, normalizeModelContextWindow, normalizeServiceTier, stripProviderPrefix, RPC_METHODS } from "../lib/constants.mjs"
 import { decodeJwtPayload, extractTokenMeta, parseCodexAuthText, readLocalCodexAuth, resolveUpstreamCredential, sanitizeUpstreamAccountId } from "../lib/auth.mjs"
-import { AeonChildSessionManager, buildAsbHeaders, credPrincipalKey, isContextWindowExceededError } from "../lib/aeon-client.mjs"
-import { buildModelsListResponse, parseResponsesRequest, parseChatRequest, parseAnthropicRequest, executeProtocolRequest, classifyProtocolError } from "../lib/translator.mjs"
+import { buildAsbHeaders, isContextWindowExceededError } from "../lib/aeon-client.mjs"
+import { buildModelsListResponse, parseResponsesRequest, parseChatRequest, parseAnthropicRequest, classifyProtocolError } from "../lib/translator.mjs"
 import { createDotGateway, startServer } from "../server.mjs"
 import { CodexAeonPlugin } from "../index.mjs"
 
-// These tests cover the legacy aeon_child transport; Orbit has its own test files.
 process.env.CHATGPT_DOT_ORBIT_MODE = "0"
 
 function makeFakeJwt(payload) {
@@ -20,7 +19,7 @@ function makeFakeJwt(payload) {
   return `${hdr}.${body}.sig`
 }
 
-function makeMockAsbFetch({ replyChunks = ["PO", "NG"], reasoningChunks = ["thinking..."], model = "gpt-6.2-astra" } = {}) {
+function makeMockAsbFetch() {
   const calls = []
   const fetchImpl = async (url, init = {}) => {
     const body = init.body ? JSON.parse(init.body) : {}
@@ -58,69 +57,7 @@ function makeMockAsbFetch({ replyChunks = ["PO", "NG"], reasoningChunks = ["thin
       })
     }
 
-    if (body.method === RPC_METHODS.PREWARM) {
-      const reqTier = body.request?.serviceTier?.string || null
-      const echoedTier = reqTier === "ultrafast" ? { null: {} } : reqTier ? { string: reqTier } : { null: {} }
-      return Response.json({
-        serviceTier: echoedTier,
-        thread: {
-          id: `thread-aeon-child-${calls.filter((c) => c.method === RPC_METHODS.PREWARM).length}`,
-          threadSource: body.request.threadSource,
-          model: body.request.model,
-        },
-      })
-    }
-
-    if (body.method === RPC_METHODS.ATTACH) {
-      const enc = new TextEncoder()
-      const frames = [
-        { result: { notification: { turnStarted: { params: { threadId: body.request.threadId, turn: { id: "turn-1" } } } } } },
-        ...reasoningChunks.map((d) => ({
-          result: { notification: { itemReasoningSummaryTextDelta: { params: { threadId: body.request.threadId, turnId: "turn-1", itemId: "rs-1", delta: d } } } },
-        })),
-        ...replyChunks.map((d) => ({
-          result: { notification: { itemAgentMessageDelta: { params: { threadId: body.request.threadId, turnId: "turn-1", itemId: "msg-1", delta: d } } } },
-        })),
-        {
-          result: {
-            notification: {
-              threadTokenUsageUpdated: {
-                params: {
-                  threadId: body.request.threadId,
-                  tokenUsage: { last: { inputTokens: "100", cachedInputTokens: "20", outputTokens: "8", reasoningOutputTokens: "4" } },
-                },
-              },
-            },
-          },
-        },
-        {
-          result: {
-            notification: {
-              turnCompleted: { params: { threadId: body.request.threadId, turn: { id: "turn-1", status: "TURN_STATUS_COMPLETED", durationMs: "320" } } },
-            },
-          },
-        },
-      ]
-      const stream = new ReadableStream({
-        start(ctrl) {
-          for (const f of frames) {
-            ctrl.enqueue(enc.encode(`${JSON.stringify(f)}\n`))
-          }
-          ctrl.close()
-        },
-      })
-      return new Response(stream, { status: 200, headers: { "Content-Type": "application/x-ndjson" } })
-    }
-
-    if (body.method === RPC_METHODS.ADD_USER_MESSAGE) {
-      return Response.json({
-        turn: { id: "turn-1", status: "TURN_STATUS_IN_PROGRESS" },
-        admissionOutcome: "ADD_USER_MESSAGE_RESPONSE_ADMISSION_OUTCOME_STARTED",
-        clientUserMessageId: body.request.clientUserMessageId,
-      })
-    }
-
-    return Response.json({ ok: true })
+    throw new Error("Unexpected upstream call: " + body.method)
   }
   return { fetchImpl, calls }
 }
@@ -220,558 +157,18 @@ test("Responses, Chat, and Anthropic parsers map model, effort, service_tier, in
   assert.equal(a.baseInstructions, "anthro sys")
 })
 
-test("executeProtocolRequest streams OpenAI Responses SSE from aeon_child Attach + AddUserMessage with serviceTier", async () => {
-  const { fetchImpl, calls } = makeMockAsbFetch()
-  const parsed = parseResponsesRequest({
-    model: "gpt-6.2-astra",
-    reasoning: { effort: "ultra" },
-    service_tier: "priority",
-    input: "Reply PONG",
-    stream: true,
-  })
-
-  const res = await executeProtocolRequest(
-    parsed,
-    { accessToken: "tok", accountId: "acct-1" },
-    { fetchImpl, warmPool: false },
-  )
-  assert.equal(res.status, 200)
-  assert.match(res.headers.get("content-type"), /text\/event-stream/)
-  const text = await res.text()
-
-  assert.match(text, /event: response\.created/)
-  assert.match(text, /event: response\.reasoning_summary_text\.delta/)
-  assert.match(text, /event: response\.output_text\.delta/)
-  assert.match(text, /"delta":"PO"/)
-  assert.match(text, /"delta":"NG"/)
-  assert.match(text, /event: response\.completed/)
-  assert.match(text, /"output_text":"PONG"/)
-  assert.match(text, /"service_tier":"fast"/)
-
-  // Verify RPC order: Prewarm(aeon_child, fast) -> Attach(application/x-ndjson) -> AddUserMessage(gpt-6.2-astra, ultra, fast)
-  assert.equal(calls[0].method, RPC_METHODS.PREWARM)
-  assert.equal(calls[0].request.threadSource, "aeon_child")
-  assert.deepEqual(calls[0].request.serviceTier, { string: "fast" })
-  assert.equal(calls[1].method, RPC_METHODS.ATTACH)
-  assert.equal(calls[1].accept, "application/x-ndjson")
-  assert.equal(calls[2].method, RPC_METHODS.ADD_USER_MESSAGE)
-  assert.equal(calls[2].request.model, "gpt-6.2-astra")
-  assert.equal(calls[2].request.effort, "max")
-  assert.deepEqual(calls[2].request.serviceTier, { string: "fast" })
-})
-
-function makeMockToolLoopFetch({ expireRespond = false } = {}) {
-  const calls = []
-  let attachCount = 0
-  let prewarmCount = 0
-  const enc = new TextEncoder()
-
-  const fetchImpl = async (url, init = {}) => {
-    const body = init.body ? JSON.parse(init.body) : {}
-    calls.push({ url: String(url), method: body.method, request: body.request })
-
-    if (body.method === RPC_METHODS.PREWARM) {
-      prewarmCount++
-      return Response.json({
-        serviceTier: body.request?.serviceTier || { null: {} },
-        thread: { id: `thread-tool-${prewarmCount}`, model: body.request.model },
-      })
-    }
-
-    if (body.method === RPC_METHODS.ADD_USER_MESSAGE) {
-      return Response.json({
-        turn: { id: `turn-${prewarmCount}`, status: "TURN_STATUS_IN_PROGRESS" },
-        admissionOutcome: "ADD_USER_MESSAGE_RESPONSE_ADMISSION_OUTCOME_STARTED",
-        clientUserMessageId: body.request.clientUserMessageId,
-      })
-    }
-
-    if (body.method === RPC_METHODS.RESPOND_SERVER_REQUEST) {
-      if (expireRespond) {
-        return Response.json({ code: 5, message: "thread not found" }, { status: 404 })
-      }
-      return Response.json({})
-    }
-
-    if (body.method === RPC_METHODS.ATTACH) {
-      attachCount++
-      const tid = body.request.threadId
-      if (attachCount === 1) {
-        // Turn 1: emit 2 parallel dynamicToolCall serverRequests and keep stream open until client parks/aborts
-        const stream = new ReadableStream({
-          start(ctrl) {
-            const frames = [
-              { result: { notification: { turnStarted: { params: { threadId: tid, turn: { id: "turn-1" } } } } } },
-              {
-                result: {
-                  serverRequest: {
-                    itemToolCall: {
-                      id: { string: "mgr:req:1" },
-                      params: { threadId: tid, turnId: "turn-1", callId: "exec-call-1", tool: "write", arguments: { file_path: "a.py", content: "print(1)" } },
-                    },
-                  },
-                },
-              },
-              {
-                result: {
-                  serverRequest: {
-                    itemToolCall: {
-                      id: { string: "mgr:req:2" },
-                      params: { threadId: tid, turnId: "turn-1", callId: "exec-call-2", tool: "read", arguments: { file_path: "b.py" } },
-                    },
-                  },
-                },
-              },
-            ]
-            for (const f of frames) ctrl.enqueue(enc.encode(`${JSON.stringify(f)}\n`))
-            // Stay open until aborted by settle timer
-            init.signal?.addEventListener("abort", () => {
-              try { ctrl.error(new DOMException("Aborted", "AbortError")) } catch {}
-            })
-          },
-        })
-        return new Response(stream, { status: 200, headers: { "Content-Type": "application/x-ndjson" } })
-      }
-
-      // Attach #2 on thread-tool-1: replay answered serverRequest first (must be ignored!), then emit final answer.
-      // Attach on fresh fallback thread-tool-2: emit turn-2 final answer directly.
-      const isFallbackThread = tid !== "thread-tool-1"
-      const activeTurnId = isFallbackThread ? `turn-${prewarmCount}` : "turn-1"
-      const frames = [
-        ...(!isFallbackThread
-          ? [
-              {
-                result: {
-                  serverRequest: {
-                    itemToolCall: {
-                      id: { string: "mgr:req:1" },
-                      params: { threadId: tid, turnId: activeTurnId, callId: "exec-call-1", tool: "write", arguments: { file_path: "a.py", content: "print(1)" } },
-                    },
-                  },
-                },
-              },
-            ]
-          : []),
-        { result: { notification: { itemAgentMessageDelta: { params: { threadId: tid, turnId: activeTurnId, itemId: "msg-2", delta: "DONE_WITH_TOOLS" } } } } },
-        { result: { notification: { turnCompleted: { params: { threadId: tid, turn: { id: activeTurnId, status: "TURN_STATUS_COMPLETED" } } } } } },
-      ]
-      const stream = new ReadableStream({
-        start(ctrl) {
-          for (const f of frames) ctrl.enqueue(enc.encode(`${JSON.stringify(f)}\n`))
-          ctrl.close()
-        },
-      })
-      return new Response(stream, { status: 200, headers: { "Content-Type": "application/x-ndjson" } })
-    }
-
-    return Response.json({})
-  }
-  return { fetchImpl, calls }
-}
-
-test("Chat Completions, Responses, and Anthropic native dynamicTools + RespondServerRequest loop", async () => {
-  const cred = { accessToken: "tok", accountId: "acct-1" }
-
-  // 1. OpenAI Chat Completions streaming parallel tool_calls -> RespondServerRequest continuation
-  {
-    const { fetchImpl, calls } = makeMockToolLoopFetch()
-    const mgr = new AeonChildSessionManager()
-    const chatTools = [
-      { type: "function", function: { name: "write", description: "write file", parameters: { type: "object", properties: { file_path: { type: "string" } } } } },
-      { type: "function", function: { name: "read", description: "read file", parameters: { type: "object", properties: { file_path: { type: "string" } } } } },
-    ]
-
-    const req1 = parseChatRequest({
-      model: "codex-aeon/gpt-6.2-astra",
-      messages: [
-        { role: "system", content: "DSH system prompt" },
-        { role: "user", content: "Create a.py and read b.py" },
-      ],
-      tools: chatTools,
-      stream: true,
-    })
-    assert.equal(req1.dynamicTools.length, 2)
-    assert.equal(req1.baseInstructions, "DSH system prompt")
-
-    const res1 = await executeProtocolRequest(req1, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
-    const sse1 = await res1.text()
-    assert.match(sse1, /"id":"exec-call-1"/)
-    assert.match(sse1, /"name":"write"/)
-    assert.match(sse1, /"id":"exec-call-2"/)
-    assert.match(sse1, /"name":"read"/)
-    assert.match(sse1, /"finish_reason":"tool_calls"/)
-
-    // Verify Prewarm sent dynamicTools, sandbox=DANGER_FULL_ACCESS, apps disabled, baseInstructions
-    assert.equal(calls[0].method, RPC_METHODS.PREWARM)
-    assert.equal(calls[0].request.sandbox, "SANDBOX_MODE_DANGER_FULL_ACCESS")
-    assert.equal(calls[0].request.config.features.flags.apps, false)
-    assert.equal(calls[0].request.dynamicTools.values.length, 2)
-    assert.equal(calls[0].request.baseInstructions, "DSH system prompt")
-
-    // Step 2: client returns tool outputs -> must hit RespondServerRequest on SAME thread without second Prewarm!
-    const req2 = parseChatRequest({
-      model: "codex-aeon/gpt-6.2-astra",
-      messages: [
-        { role: "system", content: "DSH system prompt" },
-        { role: "user", content: "Create a.py and read b.py" },
-        {
-          role: "assistant",
-          content: null,
-          tool_calls: [
-            { id: "exec-call-1", type: "function", function: { name: "write", arguments: '{"file_path":"a.py"}' } },
-            { id: "exec-call-2", type: "function", function: { name: "read", arguments: '{"file_path":"b.py"}' } },
-          ],
-        },
-        { role: "tool", tool_call_id: "exec-call-1", content: "Wrote a.py" },
-        { role: "tool", tool_call_id: "exec-call-2", content: "b.py contents" },
-      ],
-      tools: chatTools,
-      stream: true,
-    })
-    assert.equal(req2.toolResults.length, 2)
-
-    const res2 = await executeProtocolRequest(req2, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
-    const sse2 = await res2.text()
-    assert.match(sse2, /"content":"DONE_WITH_TOOLS"/)
-    assert.match(sse2, /"finish_reason":"stop"/)
-    // Only 1 Prewarm total across both turns, and 2 RespondServerRequest calls!
-    assert.equal(calls.filter((c) => c.method === RPC_METHODS.PREWARM).length, 1)
-    const responds = calls.filter((c) => c.method === RPC_METHODS.RESPOND_SERVER_REQUEST)
-    assert.equal(responds.length, 2)
-    assert.equal(responds[0].request.requestId, "mgr:req:1")
-    assert.equal(responds[1].request.requestId, "mgr:req:2")
-  }
-
-  // 2. OpenAI Responses function_call -> function_call_output continuation
-  {
-    const { fetchImpl, calls } = makeMockToolLoopFetch()
-    const mgr = new AeonChildSessionManager()
-    const req1 = parseResponsesRequest({
-      model: "gpt-6.2-astra",
-      instructions: "Codex instructions",
-      tools: [{ type: "function", name: "write", description: "write", parameters: { type: "object", properties: {} } }],
-      input: "Write a.py",
-      stream: true,
-    })
-    const res1 = await executeProtocolRequest(req1, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
-    const sse1 = await res1.text()
-    assert.match(sse1, /"type":"function_call"/)
-    assert.match(sse1, /"call_id":"exec-call-1"/)
-    assert.match(sse1, /event: response\.function_call_arguments\.done/)
-
-    const req2 = parseResponsesRequest({
-      model: "gpt-6.2-astra",
-      instructions: "Codex instructions",
-      tools: [{ type: "function", name: "write", description: "write", parameters: { type: "object", properties: {} } }],
-      input: [
-        { type: "function_call_output", call_id: "exec-call-1", output: "ok" },
-        { type: "function_call_output", call_id: "exec-call-2", output: "ok2" },
-      ],
-      stream: false,
-    })
-    const res2 = await executeProtocolRequest(req2, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
-    const json2 = await res2.json()
-    assert.equal(json2.output_text, "DONE_WITH_TOOLS")
-    assert.equal(calls.filter((c) => c.method === RPC_METHODS.PREWARM).length, 1)
-  }
-
-  // 3. Anthropic Messages tool_use -> tool_result continuation
-  {
-    const { fetchImpl, calls } = makeMockToolLoopFetch()
-    const mgr = new AeonChildSessionManager()
-    const req1 = parseAnthropicRequest({
-      model: "gpt-6.2-astra",
-      system: "Claude Code system",
-      tools: [{ name: "write", description: "write", input_schema: { type: "object", properties: {} } }],
-      messages: [{ role: "user", content: "Write a.py" }],
-      stream: true,
-    })
-    const res1 = await executeProtocolRequest(req1, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
-    const sse1 = await res1.text()
-    assert.match(sse1, /"type":"tool_use"/)
-    assert.match(sse1, /"id":"exec-call-1"/)
-    assert.match(sse1, /"type":"input_json_delta"/)
-    assert.match(sse1, /"stop_reason":"tool_use"/)
-
-    const req2 = parseAnthropicRequest({
-      model: "gpt-6.2-astra",
-      system: "Claude Code system",
-      tools: [{ name: "write", description: "write", input_schema: { type: "object", properties: {} } }],
-      messages: [
-        { role: "user", content: "Write a.py" },
-        { role: "assistant", content: [{ type: "tool_use", id: "exec-call-1", name: "write", input: {} }] },
-        {
-          role: "user",
-          content: [
-            { type: "tool_result", tool_use_id: "exec-call-1", content: "ok" },
-            { type: "tool_result", tool_use_id: "exec-call-2", content: "ok2" },
-          ],
-        },
-      ],
-      stream: false,
-    })
-    const res2 = await executeProtocolRequest(req2, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
-    const json2 = await res2.json()
-    assert.equal(json2.stop_reason, "end_turn")
-    assert.ok(json2.content.some((b) => b.type === "text" && b.text === "DONE_WITH_TOOLS"))
-    assert.equal(calls.filter((c) => c.method === RPC_METHODS.PREWARM).length, 1)
-  }
-
-  // 4. Expired parked thread gracefully falls back to fresh Prewarm + AddUserMessage
-  {
-    const { fetchImpl, calls } = makeMockToolLoopFetch({ expireRespond: true })
-    const mgr = new AeonChildSessionManager()
-    const tools = [{ type: "function", function: { name: "write", description: "write", parameters: { type: "object" } } }]
-    const req1 = parseChatRequest({ model: "gpt-6.2-astra", messages: [{ role: "user", content: "go" }], tools, stream: false })
-    const res1 = await executeProtocolRequest(req1, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
-    const j1 = await res1.json()
-    assert.equal(j1.choices[0].finish_reason, "tool_calls")
-
-    const req2 = parseChatRequest({
-      model: "gpt-6.2-astra",
-      messages: [
-        { role: "user", content: "go" },
-        { role: "assistant", content: null, tool_calls: [{ id: "exec-call-1", type: "function", function: { name: "write", arguments: "{}" } }] },
-        { role: "tool", tool_call_id: "exec-call-1", content: "wrote" },
-      ],
-      tools,
-      stream: false,
-    })
-    const res2 = await executeProtocolRequest(req2, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
-    assert.equal(res2.status, 200)
-    const j2 = await res2.json()
-    assert.equal(j2.choices[0].message.content, "DONE_WITH_TOOLS")
-    assert.equal(calls.filter((c) => c.method === RPC_METHODS.PREWARM).length, 2)
-  }
-
-  // 5. Stateless multi-turn Chat Completions reuses warm thread across Turn 1 -> Turn 2 without re-Prewarm
-  {
-    const { fetchImpl, calls } = makeMockAsbFetch({ replyChunks: ["FIRST_REPLY"] })
-    const mgr = new AeonChildSessionManager()
-    const tools = [{ type: "function", function: { name: "write", description: "write", parameters: { type: "object" } } }]
-
-    const turn1 = parseChatRequest({
-      model: "gpt-6.2-astra",
-      messages: [
-        { role: "system", content: "sys" },
-        { role: "user", content: "Write python 1..100" },
-      ],
-      tools,
-      stream: false,
-    })
-    const r1 = await executeProtocolRequest(turn1, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
-    assert.equal((await r1.json()).choices[0].message.content, "FIRST_REPLY")
-    assert.equal(calls.filter((c) => c.method === RPC_METHODS.PREWARM).length, 1)
-
-    const turn2 = parseChatRequest({
-      model: "gpt-6.2-astra",
-      messages: [
-        { role: "system", content: "sys" },
-        { role: "user", content: "Write python 1..100" },
-        { role: "assistant", content: "FIRST_REPLY" },
-        { role: "user", content: "Create the script" },
-      ],
-      tools,
-      stream: false,
-    })
-    assert.ok(turn2.conversationPrefixHash)
-    const r2 = await executeProtocolRequest(turn2, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
-    assert.equal(r2.status, 200)
-    // Still only 1 Prewarm! Turn 2 sent only "Create the script" via AddUserMessage on the same thread.
-    assert.equal(calls.filter((c) => c.method === RPC_METHODS.PREWARM).length, 1)
-    const addCalls = calls.filter((c) => c.method === RPC_METHODS.ADD_USER_MESSAGE)
-    assert.equal(addCalls.length, 2)
-    assert.equal(addCalls[1].request.input.values[0].text.text, "Create the script")
-  }
-})
-
-test("Native Codex Desktop colliding tools alias to local__* and emit custom_tool_call for freeform apply_patch", async () => {
-  const cred = { accessToken: "tok", accountId: "acct-1" }
-  const calls = []
-  let attachCount = 0
-  const enc = new TextEncoder()
-
-  const fetchImpl = async (url, init = {}) => {
-    const body = init.body ? JSON.parse(init.body) : {}
-    calls.push({ method: body.method, request: body.request })
-
-    if (body.method === RPC_METHODS.PREWARM) {
-      return Response.json({
-        serviceTier: { string: "fast" },
-        thread: { id: "thread-codex-native-1", model: body.request.model },
-      })
-    }
-    if (body.method === RPC_METHODS.ADD_USER_MESSAGE) {
-      return Response.json({
-        turn: { id: "turn-cn-1", status: "TURN_STATUS_IN_PROGRESS" },
-        admissionOutcome: "ADD_USER_MESSAGE_RESPONSE_ADMISSION_OUTCOME_STARTED",
-        clientUserMessageId: body.request.clientUserMessageId,
-      })
-    }
-    if (body.method === RPC_METHODS.RESPOND_SERVER_REQUEST) {
-      return Response.json({})
-    }
-    if (body.method === RPC_METHODS.ATTACH) {
-      attachCount++
-      const tid = body.request.threadId
-      if (attachCount === 1) {
-        const stream = new ReadableStream({
-          start(ctrl) {
-            const frames = [
-              { result: { notification: { turnStarted: { params: { threadId: tid, turn: { id: "turn-cn-1" } } } } } },
-              {
-                result: {
-                  serverRequest: {
-                    itemToolCall: {
-                      id: { string: "mgr:cn:1" },
-                      params: {
-                        threadId: tid,
-                        turnId: "turn-cn-1",
-                        callId: "exec-cn-1",
-                        tool: "local__exec_command",
-                        arguments: { cmd: "dir" },
-                      },
-                    },
-                  },
-                },
-              },
-              {
-                result: {
-                  serverRequest: {
-                    itemToolCall: {
-                      id: { string: "mgr:cn:2" },
-                      params: {
-                        threadId: tid,
-                        turnId: "turn-cn-1",
-                        callId: "exec-cn-2",
-                        tool: "local__apply_patch",
-                        arguments: { input: "*** Begin Patch\n*** Add File: print_numbers.py\n+print(1)\n*** End Patch" },
-                      },
-                    },
-                  },
-                },
-              },
-            ]
-            for (const f of frames) ctrl.enqueue(enc.encode(`${JSON.stringify(f)}\n`))
-            init.signal?.addEventListener("abort", () => {
-              try { ctrl.error(new DOMException("Aborted", "AbortError")) } catch {}
-            })
-          },
-        })
-        return new Response(stream, { status: 200, headers: { "Content-Type": "application/x-ndjson" } })
-      }
-      const frames = [
-        { result: { notification: { itemAgentMessageDelta: { params: { threadId: tid, turnId: "turn-cn-1", itemId: "msg-cn", delta: "CREATED_LOCAL_FILE" } } } } },
-        { result: { notification: { turnCompleted: { params: { threadId: tid, turn: { id: "turn-cn-1", status: "TURN_STATUS_COMPLETED" } } } } } },
-      ]
-      const stream = new ReadableStream({
-        start(ctrl) {
-          for (const f of frames) ctrl.enqueue(enc.encode(`${JSON.stringify(f)}\n`))
-          ctrl.close()
-        },
-      })
-      return new Response(stream, { status: 200, headers: { "Content-Type": "application/x-ndjson" } })
-    }
-    return Response.json({})
-  }
-
-  const mgr = new AeonChildSessionManager()
-  const codexTools = [
-    {
-      type: "function",
-      name: "exec_command",
-      description: "Runs a shell command",
-      parameters: { type: "object", properties: { cmd: { type: "string" } }, required: ["cmd"] },
-    },
-    {
-      type: "custom",
-      name: "apply_patch",
-      description: "Applies a freeform patch",
-      format: { type: "grammar", syntax: "lark", definition: "start: /./" },
-    },
-    {
-      type: "namespace",
-      name: "collaboration",
-      description: "Collab",
-      tools: [
-        { type: "function", name: "spawn_agent", description: "Spawn", parameters: { type: "object", properties: {} } },
-      ],
-    },
-  ]
-
-  const req1 = parseResponsesRequest({
-    model: "codex-aeon/gpt-6.2-astra",
-    instructions: "Codex native system",
-    tools: codexTools,
-    input: "在当前目录下创建一个Python脚本，从1打印到100。",
-    stream: true,
-  })
-  // Colliding names must be aliased to local__* before Prewarm
-  assert.equal(req1.dynamicTools[0].function.name, "local__exec_command")
-  assert.equal(req1.dynamicTools[1].function.name, "local__apply_patch")
-  assert.ok(req1.dynamicTools[1].function.inputSchema.properties.input)
-  assert.equal(req1.dynamicTools[2].namespace.name, "local__collaboration")
-  assert.match(req1.developerInstructions, /local__exec_command/)
-  assert.match(req1.developerInstructions, /local__apply_patch/)
-
-  const res1 = await executeProtocolRequest(req1, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
-  const sse1 = await res1.text()
-  // Un-aliased back to exact Codex native names and types!
-  assert.match(sse1, /"type":"function_call".*"call_id":"exec-cn-1","name":"exec_command"/)
-  assert.match(sse1, /"type":"custom_tool_call".*"call_id":"exec-cn-2","name":"apply_patch"/)
-  assert.match(sse1, /event: response\.custom_tool_call_input\.delta/)
-  assert.match(sse1, /event: response\.custom_tool_call_input\.done/)
-  assert.match(sse1, /\*\*\* Begin Patch/)
-
-  // Step 2: Codex returns function_call_output + custom_tool_call_output
-  const req2 = parseResponsesRequest({
-    model: "codex-aeon/gpt-6.2-astra",
-    instructions: "Codex native system",
-    tools: codexTools,
-    input: [
-      { type: "function_call_output", call_id: "exec-cn-1", output: "Directory empty" },
-      { type: "custom_tool_call_output", call_id: "exec-cn-2", output: "Success. Added print_numbers.py" },
-    ],
-    stream: false,
-  })
-  assert.equal(req2.toolResults.length, 2)
-  const res2 = await executeProtocolRequest(req2, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
-  const j2 = await res2.json()
-  assert.equal(j2.output_text, "CREATED_LOCAL_FILE")
-  assert.equal(calls.filter((c) => c.method === RPC_METHODS.PREWARM).length, 1)
-  assert.equal(calls.filter((c) => c.method === RPC_METHODS.RESPOND_SERVER_REQUEST).length, 2)
-})
-
-test("AeonChildSessionManager isolates standby pool by serviceTier and reflects server downgrade", async () => {
-  const { fetchImpl } = makeMockAsbFetch()
-  const mgr = new AeonChildSessionManager({ maxStandby: 4 })
-  const cred = { accessToken: "tok", accountId: "acct-1" }
-
-  const a = await mgr.acquireThread(cred, { model: "gpt-6.2-astra", serviceTier: "fast", warmPool: true, fetchImpl })
-  assert.equal(a.appliedServiceTier, "fast")
-  // Wait for async replenish
-  await new Promise((r) => setTimeout(r, 20))
-
-  // Acquiring default tier must NOT reuse the fast standby thread
-  const b = await mgr.acquireThread(cred, { model: "gpt-6.2-astra", serviceTier: null, warmPool: true, fetchImpl })
-  assert.equal(b.reused, false)
-  assert.equal(b.appliedServiceTier, null)
-
-  // Acquiring fast again DOES reuse the fast standby thread
-  const c = await mgr.acquireThread(cred, { model: "gpt-6.2-astra", serviceTier: "fast", warmPool: true, fetchImpl })
-  assert.equal(c.reused, true)
-  assert.equal(c.appliedServiceTier, "fast")
-
-  // Server downgrade (ultrafast -> null) is reflected in appliedServiceTier
-  const d = await mgr.acquireThread(cred, { model: "gpt-6.2-astra", serviceTier: "ultrafast", warmPool: false, fetchImpl })
-  assert.equal(d.appliedServiceTier, null)
-})
-
 test("Local gateway HTTP server serves UI, /v1/models, /v1/responses, /v1/chat/completions, /v1/messages", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-aeon-test-"))
   const statePath = path.join(tmpDir, "state.json")
-  const { fetchImpl } = makeMockAsbFetch()
-  const gw = createDotGateway({ port: 0, statePath, fetchImpl })
+  const { fetchImpl, calls } = makeMockAsbFetch()
+  const orbitClient = {
+    async chat({ onDelta }) {
+      onDelta?.("PO")
+      onDelta?.("NG")
+      return { text: "PONG" }
+    },
+  }
+  const gw = createDotGateway({ port: 0, statePath, fetchImpl, orbitClient })
   gw.store.update({
     upstreamAuth: { accessToken: "mock-jwt", accountId: "acct-mock", email: "mock@test", source: "manual" },
   })
@@ -810,12 +207,12 @@ test("Local gateway HTTP server serves UI, /v1/models, /v1/responses, /v1/chat/c
     assert.equal(rRes.status, 200)
     const rJson = await rRes.json()
     assert.equal(rJson.output_text, "PONG")
-    assert.equal(rJson.service_tier, "fast")
-    assert.equal(rJson.usage.input_tokens, 100)
+    assert.equal(rJson.usage.input_tokens, 0)
     assert.equal((await fetch(base + "/api/ui/diagnostics")).status, 403)
     const records = await (await fetch(base + "/api/ui/diagnostics", {
       headers: { "X-UI-Token": gw.uiToken },
     })).json()
+    assert.equal(records[0].route, "Orbit 文本")
     assert.equal(records[0].requested, "ultra")
     assert.equal(records[0].effort, "max")
     assert.equal(records[0].status, "完成")
@@ -830,7 +227,6 @@ test("Local gateway HTTP server serves UI, /v1/models, /v1/responses, /v1/chat/c
     assert.equal(cRes.status, 200)
     const cText = await cRes.text()
     assert.match(cText, /"content":"PO"/)
-    assert.match(cText, /"service_tier":"fast"/)
     assert.match(cText, /data: \[DONE\]/)
 
     // 5. /v1/messages non-stream
@@ -863,7 +259,17 @@ test("Local gateway HTTP server serves UI, /v1/models, /v1/responses, /v1/chat/c
     })
     assert.equal(probeRes.status, 200)
     const probeJson = await probeRes.json()
-    assert.equal(probeJson.appliedServiceTier, "fast")
+    assert.equal(probeJson.requestedServiceTier, "fast")
+    assert.equal(probeJson.transport, "orbit")
+    const stream = await fetch(base + "/api/ui/test-stream", {
+      method: "POST",
+      headers: { "X-UI-Token": gw.uiToken },
+      body: JSON.stringify({ model: "gpt-6.2-astra", prompt: "ping" }),
+    })
+    const events = (await stream.text()).trim().split("\n").map(line => JSON.parse(line))
+    assert.equal(events.at(-1).transport, "orbit")
+    assert.equal(events.at(-1).text, "PONG")
+    assert.deepEqual(calls.map(call => call.method), [RPC_METHODS.LIST_MODELS])
   } finally {
     gw.server.close()
     fs.rmSync(tmpDir, { recursive: true, force: true })
@@ -988,21 +394,20 @@ test("CodexAeonPlugin exposes valid Magpie/OpenCode provider hooks", async () =>
   assert.equal(hooks.auth.provider, "codex-aeon")
   assert.equal(hooks.auth.rotating, true)
   assert.ok(Array.isArray(hooks.auth.methods) && hooks.auth.methods.length === 2)
-  assert.ok(Array.isArray(hooks.auth.options) && hooks.auth.options.length === 11)
-  assert.ok(hooks.auth.options.some((o) => o.key === "orbit_legacy_fallback"))
+  assert.ok(Array.isArray(hooks.auth.options))
+  assert.ok(!hooks.auth.options.some((o) => o.key === "orbit_legacy_fallback"))
   assert.ok(hooks.auth.options.some((o) => o.key === "ultrafast_mode"))
   assert.ok(hooks.auth.options.some((o) => o.key === "fast_mode"))
 
-  const cfg = {}
+  const cfg = { provider: { "codex-aeon": { models: { "gpt-image-2": {} } } } }
   await hooks.config(cfg)
   assert.equal(cfg.provider["codex-aeon"].npm, "@ai-sdk/openai")
-  assert.equal(Object.keys(cfg.provider["codex-aeon"].models).length, 10)
+  assert.equal(Object.keys(cfg.provider["codex-aeon"].models).length, DEFAULT_MODELS.length)
   assert.ok(cfg.provider["codex-aeon"].models["gpt-6.3-astra"])
   assert.equal(cfg.provider["codex-aeon"].models["gpt-6.2-astra"].name, "ChatGPT Dot · GPT-6.2-Astra")
   assert.equal(cfg.provider["codex-aeon"].models["gpt-6.2-astra"].fast, true)
   assert.deepEqual(cfg.provider["codex-aeon"].models["gpt-6.2-astra"].serviceTiers, ["priority"])
-  assert.deepEqual(cfg.provider["codex-aeon"].models["gpt-image-2"].modalities.output, ["image"])
-  assert.equal(cfg.provider["codex-aeon"].models["gpt-image-2"].fast, false)
+  assert.equal(cfg.provider["codex-aeon"].models["gpt-image-2"], undefined)
 })
 
 
@@ -1153,201 +558,7 @@ test("resolveUpstreamCredential and buildAsbHeaders strip email/placeholder labe
   assert.equal(directHdrs["X-OpenAI-Fedramp"], "true")
 })
 
-test("AeonChildSessionManager isolates standby, chains, convThreads, and pendingTurns by userId and opaque token", async () => {
-  const { fetchImpl } = makeMockAsbFetch()
-  const mgr = new AeonChildSessionManager({ maxStandby: 4 })
-  const credSeatA = { accessToken: "tok-a", accountId: "team-ws-1", userId: "user-A", email: "a@corp.com" }
-  const credSeatB = { accessToken: "tok-b", accountId: "team-ws-1", userId: "user-B", email: "b@corp.com" }
-
-  assert.notEqual(credPrincipalKey(credSeatA), credPrincipalKey(credSeatB))
-  assert.notEqual(credPrincipalKey({ accessToken: "opaque-1" }), credPrincipalKey({ accessToken: "opaque-2" }))
-
-  // 1. Standby isolation between two seats in the same Team workspace
-  await mgr.acquireThread(credSeatA, { model: "gpt-6.2-sol", warmPool: true, fetchImpl })
-  await new Promise((r) => setTimeout(r, 20))
-  const seatBAcq = await mgr.acquireThread(credSeatB, { model: "gpt-6.2-sol", warmPool: true, fetchImpl })
-  assert.equal(seatBAcq.reused, false)
-  const seatAAcq = await mgr.acquireThread(credSeatA, { model: "gpt-6.2-sol", warmPool: true, fetchImpl })
-  assert.equal(seatAAcq.reused, true)
-
-  // 2. Chain (previous_response_id) isolation
-  mgr.saveChain("resp_seat_a", "thread-seat-a", "gpt-6.2-sol", credSeatA)
-  assert.equal(mgr.getChain("resp_seat_a", credSeatA)?.threadId, "thread-seat-a")
-  assert.equal(mgr.getChain("resp_seat_a", credSeatB), null)
-
-  // 3. Conversation thread isolation
-  mgr.saveConversationThread("prefix-1", { threadId: "thread-conv-a", cred: credSeatA, model: "gpt-6.2-sol" })
-  assert.equal(mgr.checkoutConversationThread(credSeatB, "prefix-1"), null)
-  assert.equal(mgr.checkoutConversationThread(credSeatA, "prefix-1")?.threadId, "thread-conv-a")
-
-  // 4. Pending tool turn isolation
-  mgr.registerPendingToolCalls({
-    cred: credSeatA,
-    threadId: "thread-tool-a",
-    turnId: "turn-1",
-    model: "gpt-6.2-sol",
-    calls: [{ callId: "call-shared", requestId: "req-1", name: "read" }],
-  })
-  assert.equal(mgr.matchPendingToolResults(credSeatB, [{ callId: "call-shared", content: "hi" }]), null)
-  assert.equal(mgr.matchPendingToolResults(credSeatA, [{ callId: "call-shared", content: "hi" }])?.threadId, "thread-tool-a")
-})
-
-test("executeProtocolRequest recovers from 403 thread access denied on stale standby, chained thread, and restricted workspace sandbox", async () => {
-  const cred = { accessToken: "tok", accountId: "acct-ws-1", userId: "user-1", plan: "enterprise" }
-  const enc = new TextEncoder()
-
-  function makeAttachStream(threadId, replyText) {
-    const frames = [
-      { result: { notification: { turnStarted: { params: { threadId, turn: { id: "turn-ok" } } } } } },
-      { result: { notification: { itemAgentMessageDelta: { params: { threadId, turnId: "turn-ok", itemId: "msg-1", delta: replyText } } } } },
-      { result: { notification: { turnCompleted: { params: { threadId, turn: { id: "turn-ok", status: "TURN_STATUS_COMPLETED" } } } } } },
-    ]
-    return new Response(
-      new ReadableStream({
-        start(ctrl) {
-          for (const f of frames) ctrl.enqueue(enc.encode(`${JSON.stringify(f)}\n`))
-          ctrl.close()
-        },
-      }),
-      { status: 200, headers: { "Content-Type": "application/x-ndjson" } },
-    )
-  }
-
-  // Case A: Stale standby thread fails AddUserMessage with HTTP 403 -> retries fresh Prewarm and succeeds
-  {
-    const mgr = new AeonChildSessionManager({ maxStandby: 4 })
-    const key = mgr._key(cred, "gpt-6.2-sol", undefined, "")
-    mgr.standby.push({ key, threadId: "thread-stale-403", appliedServiceTier: null, createdAt: Date.now() })
-
-    const calls = []
-    const fetchImpl = async (_url, init = {}) => {
-      const body = JSON.parse(init.body)
-      calls.push({ method: body.method, request: body.request })
-      if (body.method === RPC_METHODS.PREWARM) {
-        return Response.json({ thread: { id: "thread-fresh-ok", model: body.request.model } })
-      }
-      if (body.method === RPC_METHODS.ATTACH) {
-        return makeAttachStream(body.request.threadId, "RECOVERED_STANDBY")
-      }
-      if (body.method === RPC_METHODS.ADD_USER_MESSAGE) {
-        if (body.request.threadId === "thread-stale-403") {
-          return Response.json({ code: 7, message: "thread access denied" }, { status: 403 })
-        }
-        return Response.json({ turn: { id: "turn-ok" } })
-      }
-      return Response.json({})
-    }
-
-    const req = parseResponsesRequest({ model: "gpt-6.2-sol", input: "hello", stream: false })
-    const res = await executeProtocolRequest(req, cred, { fetchImpl, sessionManager: mgr, warmPool: true })
-    assert.equal(res.status, 200)
-    const j = await res.json()
-    assert.equal(j.output_text, "RECOVERED_STANDBY")
-    assert.equal(calls.filter((c) => c.method === RPC_METHODS.ADD_USER_MESSAGE).length, 2)
-  }
-
-  // Case B: Chained previous_response_id thread fails AddUserMessage with HTTP 403 -> deletes chain, retries fresh Prewarm
-  {
-    const mgr = new AeonChildSessionManager()
-    mgr.saveChain("resp_old_chain", "thread-denied-chain", "gpt-6.2-sol", cred)
-
-    const fetchImpl = async (_url, init = {}) => {
-      const body = JSON.parse(init.body)
-      if (body.method === RPC_METHODS.RESUME) {
-        return Response.json({ ok: true })
-      }
-      if (body.method === RPC_METHODS.PREWARM) {
-        return Response.json({ thread: { id: "thread-fresh-chain", model: body.request.model } })
-      }
-      if (body.method === RPC_METHODS.ATTACH) {
-        return makeAttachStream(body.request.threadId, "RECOVERED_CHAIN")
-      }
-      if (body.method === RPC_METHODS.ADD_USER_MESSAGE) {
-        if (body.request.threadId === "thread-denied-chain") {
-          return Response.json({ code: 7, message: "thread access denied" }, { status: 403 })
-        }
-        return Response.json({ turn: { id: "turn-ok" } })
-      }
-      return Response.json({})
-    }
-
-    const req = parseResponsesRequest({ model: "gpt-6.2-sol", previous_response_id: "resp_old_chain", input: "next", stream: false })
-    const res = await executeProtocolRequest(req, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
-    assert.equal(res.status, 200)
-    const j = await res.json()
-    assert.equal(j.output_text, "RECOVERED_CHAIN")
-    assert.equal(mgr.getChain("resp_old_chain", cred), null)
-  }
-
-  // Case C: Brand-new Prewarm with DANGER_FULL_ACCESS fails AddUserMessage with 403 -> retries without sandbox/approvalPolicy overrides
-  {
-    const mgr = new AeonChildSessionManager()
-    const prewarmReqs = []
-    let preCount = 0
-    const fetchImpl = async (_url, init = {}) => {
-      const body = JSON.parse(init.body)
-      if (body.method === RPC_METHODS.PREWARM) {
-        preCount++
-        prewarmReqs.push(body.request)
-        return Response.json({ thread: { id: `thread-policy-${preCount}`, model: body.request.model } })
-      }
-      if (body.method === RPC_METHODS.ATTACH) {
-        return makeAttachStream(body.request.threadId, "RECOVERED_POLICY")
-      }
-      if (body.method === RPC_METHODS.ADD_USER_MESSAGE) {
-        if (body.request.threadId === "thread-policy-1") {
-          return Response.json({ code: 7, message: "thread access denied" }, { status: 403 })
-        }
-        return Response.json({ turn: { id: "turn-ok" } })
-      }
-      return Response.json({})
-    }
-
-    const req = parseResponsesRequest({ model: "gpt-6.2-sol", input: "hi", stream: false })
-    const res = await executeProtocolRequest(req, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
-    assert.equal(res.status, 200)
-    const j = await res.json()
-    assert.equal(j.output_text, "RECOVERED_POLICY")
-    assert.equal(prewarmReqs.length, 2)
-    assert.equal(prewarmReqs[0].sandbox, "SANDBOX_MODE_DANGER_FULL_ACCESS")
-    assert.equal(prewarmReqs[1].sandbox, undefined)
-    assert.equal(prewarmReqs[1].approvalPolicy, undefined)
-  }
-
-  // Case D: Persistent 403 even after relaxed retry surfaces diagnostic accountId & plan context
-  {
-    const mgr = new AeonChildSessionManager()
-    const fetchImpl = async (_url, init = {}) => {
-      const body = JSON.parse(init.body)
-      if (body.method === RPC_METHODS.PREWARM) {
-        return Response.json({ thread: { id: "thread-always-403", model: body.request.model } })
-      }
-      if (body.method === RPC_METHODS.ATTACH) {
-        return makeAttachStream(body.request.threadId, "NEVER")
-      }
-      if (body.method === RPC_METHODS.ADD_USER_MESSAGE) {
-        return Response.json({ code: 7, message: "thread access denied" }, { status: 403 })
-      }
-      return Response.json({})
-    }
-
-    const req = parseResponsesRequest({ model: "gpt-6.2-sol", input: "hi", stream: false })
-    await assert.rejects(
-      () => executeProtocolRequest(req, cred, { fetchImpl, sessionManager: mgr, warmPool: false }),
-      (err) => {
-        assert.equal(err.httpStatus, 403)
-        assert.match(err.message, /ThreadService\/AddUserMessage failed \(HTTP 403\): thread access denied/)
-        assert.match(err.message, /accountId=acct-ws-1/)
-        assert.match(err.message, /plan=enterprise/)
-        return true
-      },
-    )
-  }
-})
-
-test("ContextWindowExceeded maps to protocol-standard compaction errors, deduplicates developerInstructions, and recovers full convThreads", async () => {
-  const cred = { accessToken: "tok", accountId: "acct-ctx-1", userId: "user-ctx-1" }
-  const enc = new TextEncoder()
+test("ContextWindowExceeded maps to protocol-standard compaction errors", async () => {
   const overflowMsg = "Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying."
 
   assert.equal(isContextWindowExceededError(overflowMsg), true)
@@ -1356,151 +567,6 @@ test("ContextWindowExceeded maps to protocol-standard compaction errors, dedupli
   assert.equal(classifyProtocolError("anthropic", new Error(overflowMsg)).type, "invalid_request_error")
   assert.match(classifyProtocolError("anthropic", new Error(overflowMsg)).message, /prompt is too long/i)
 
-  function makeOverflowFetch({ failThreadIds = null, replyOnOk = "FRESH_OK" } = {}) {
-    let preCount = 0
-    const calls = []
-    const fetchImpl = async (_url, init = {}) => {
-      const body = JSON.parse(init.body)
-      calls.push({ method: body.method, request: body.request })
-      if (body.method === RPC_METHODS.PREWARM) {
-        preCount++
-        return Response.json({ thread: { id: `thread-ctx-${preCount}`, model: body.request.model } })
-      }
-      if (body.method === RPC_METHODS.ADD_USER_MESSAGE) {
-        const shouldOverflow = failThreadIds ? failThreadIds.has(body.request.threadId) : true
-        return Response.json({ turn: { id: shouldOverflow ? "turn-ovf" : "turn-ok" } })
-      }
-      if (body.method === RPC_METHODS.ATTACH) {
-        const tid = body.request.threadId
-        const shouldOverflow = failThreadIds ? failThreadIds.has(tid) : true
-        const frames = shouldOverflow
-          ? [
-              { result: { notification: { turnStarted: { params: { threadId: tid, turn: { id: "turn-ovf" } } } } } },
-              {
-                result: {
-                  notification: {
-                    turnCompleted: {
-                      params: {
-                        threadId: tid,
-                        turn: {
-                          id: "turn-ovf",
-                          status: "TURN_STATUS_FAILED",
-                          error: { message: overflowMsg, codexErrorInfo: "contextWindowExceeded" },
-                        },
-                      },
-                    },
-                  },
-                },
-              },
-            ]
-          : [
-              { result: { notification: { turnStarted: { params: { threadId: tid, turn: { id: "turn-ok" } } } } } },
-              { result: { notification: { itemAgentMessageDelta: { params: { threadId: tid, turnId: "turn-ok", itemId: "m1", delta: replyOnOk } } } } },
-              { result: { notification: { turnCompleted: { params: { threadId: tid, turn: { id: "turn-ok", status: "TURN_STATUS_COMPLETED" } } } } } },
-            ]
-        return new Response(
-          new ReadableStream({
-            start(ctrl) {
-              for (const f of frames) ctrl.enqueue(enc.encode(`${JSON.stringify(f)}\n`))
-              ctrl.close()
-            },
-          }),
-          { status: 200, headers: { "Content-Type": "application/x-ndjson" } },
-        )
-      }
-      return Response.json({})
-    }
-    return { fetchImpl, calls }
-  }
-
-  // 1. Responses streaming emits response.failed + error with code=context_length_exceeded and clears dead chain
-  {
-    const { fetchImpl, calls } = makeOverflowFetch()
-    const mgr = new AeonChildSessionManager()
-    mgr.saveChain("resp_full_chain", "thread-full-1", "gpt-6.2-astra", cred)
-    const req = parseResponsesRequest({
-      model: "gpt-6.2-astra",
-      previous_response_id: "resp_full_chain",
-      input: [
-        { role: "developer", content: "Dev rules" },
-        { role: "user", content: "huge prompt" },
-      ],
-      stream: true,
-    })
-    const res = await executeProtocolRequest(req, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
-    const sse = await res.text()
-    assert.match(sse, /event: response\.failed/)
-    assert.match(sse, /"status":"failed"/)
-    assert.match(sse, /"code":"context_length_exceeded"/)
-    assert.equal(mgr.getChain("resp_full_chain", cred), null)
-    // Explicitly chained turn is allowed to forward updated developerInstructions
-    assert.equal(calls.find((c) => c.method === RPC_METHODS.ADD_USER_MESSAGE).request.developerInstructions, "Dev rules")
-  }
-
-  // 2. Fresh Prewarm does NOT duplicate developerInstructions onto AddUserMessage, and non-stream maps to HTTP 400
-  {
-    const { fetchImpl, calls } = makeOverflowFetch()
-    const mgr = new AeonChildSessionManager()
-    const req = parseResponsesRequest({
-      model: "gpt-6.2-astra",
-      input: [
-        { role: "developer", content: "Large dev prompt" },
-        { role: "user", content: "hi" },
-      ],
-      stream: false,
-    })
-    const res = await executeProtocolRequest(req, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
-    assert.equal(res.status, 400)
-    const j = await res.json()
-    assert.equal(j.error.code, "context_length_exceeded")
-    assert.equal(j.error.type, "invalid_request_error")
-    assert.equal(calls.find((c) => c.method === RPC_METHODS.PREWARM).request.developerInstructions, "Large dev prompt")
-    assert.equal(calls.find((c) => c.method === RPC_METHODS.ADD_USER_MESSAGE).request.developerInstructions, undefined)
-  }
-
-  // 3. Anthropic streaming & non-streaming emit invalid_request_error + "prompt is too long"
-  {
-    const { fetchImpl } = makeOverflowFetch()
-    const reqStream = parseAnthropicRequest({ model: "gpt-6.2-astra", messages: [{ role: "user", content: "big" }], stream: true })
-    const resStream = await executeProtocolRequest(reqStream, cred, { fetchImpl, sessionManager: new AeonChildSessionManager(), warmPool: false })
-    const sse = await resStream.text()
-    assert.match(sse, /"type":"invalid_request_error"/)
-    assert.match(sse, /prompt is too long/i)
-
-    const reqJson = parseAnthropicRequest({ model: "gpt-6.2-astra", messages: [{ role: "user", content: "big" }], stream: false })
-    const resJson = await executeProtocolRequest(reqJson, cred, { fetchImpl, sessionManager: new AeonChildSessionManager(), warmPool: false })
-    assert.equal(resJson.status, 400)
-    const j = await resJson.json()
-    assert.equal(j.error.type, "invalid_request_error")
-    assert.match(j.error.message, /prompt is too long/i)
-  }
-
-  // 4. Reused convThread that overflows before emitting output cleanly recovers on a fresh Prewarm
-  {
-    const { fetchImpl, calls } = makeOverflowFetch({ failThreadIds: new Set(["thread-bloated-conv"]), replyOnOk: "CLEAN_RECOVERY" })
-    const mgr = new AeonChildSessionManager()
-    const turn2 = parseChatRequest({
-      model: "gpt-6.2-astra",
-      messages: [
-        { role: "system", content: "sys" },
-        { role: "user", content: "first" },
-        { role: "assistant", content: "reply1" },
-        { role: "user", content: "second" },
-      ],
-      stream: false,
-    })
-    assert.ok(turn2.conversationPrefixHash)
-    mgr.saveConversationThread(turn2.conversationPrefixHash, {
-      threadId: "thread-bloated-conv",
-      cred,
-      model: "gpt-6.2-astra",
-    })
-    const res = await executeProtocolRequest(turn2, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
-    assert.equal(res.status, 200)
-    const j = await res.json()
-    assert.equal(j.choices[0].message.content, "CLEAN_RECOVERY")
-    assert.equal(calls.filter((c) => c.method === RPC_METHODS.PREWARM).length, 1)
-  }
 })
 
 test("/responses/compact returns HTTP 404 unsupported_endpoint instead of misrouting to Chat", async () => {
@@ -1575,7 +641,7 @@ test("Concurrent OAuth refresh shares a single in-flight request (no double-spen
   assert.equal(a.refreshToken, "rt-next-sf")
 })
 
-test("872K max context window: normalizeModelContextWindow, buildModelsListResponse, and Prewarm config override", async () => {
+test("872K max context window: normalizeModelContextWindow, buildModelsListResponse, and context override", async () => {
   assert.equal(normalizeModelContextWindow(true), MAX_MODEL_CONTEXT_WINDOW)
   assert.equal(normalizeModelContextWindow("872k"), 872000)
   assert.equal(normalizeModelContextWindow("default"), null)
@@ -1640,84 +706,9 @@ test("Structured output invalid JSON schema returns HTTP 400 invalid_json_schema
       },
     },
   })
-  const cred = { accessToken: makeFakeJwt({ exp: Math.floor(Date.now() / 1000) + 3600 }), accountId: "acct-schema", userId: "u-schema" }
-  const res = await executeProtocolRequest(parsed, cred, {
-    fetchImpl: async () => {
-      throw new Error("should not call upstream on invalid_json_schema")
-    },
-  })
-  assert.equal(res.status, 400)
-  const body = await res.json()
-  assert.equal(body.error.code, "invalid_json_schema")
-})
-
-test("Native Codex image generation & editing: /v1/images/generations and /v1/images/edits via direct Codex backend", async () => {
-  assert.equal(isImageGenerationModel("gpt-image-2"), true)
-  assert.equal(isImageGenerationModel("codex-aeon/gpt-image-2-codex"), true)
-  assert.equal(isImageGenerationModel("gpt-6.2-astra"), false)
-
-  const png1x1B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-  const seenUrls = []
-  const fetchImpl = async (url, init = {}) => {
-    const u = String(url)
-    seenUrls.push(u)
-    if (u === CHATGPT_CODEX_IMAGES_GEN_URL || u === CHATGPT_CODEX_IMAGES_EDIT_URL) {
-      return Response.json({
-        created: Math.floor(Date.now() / 1000),
-        model: "gpt-image-2-codex",
-        data: [{ b64_json: png1x1B64, revised_prompt: "a crisp red dot" }],
-        usage: { input_tokens: 12, output_tokens: 100, total_tokens: 112 },
-      })
-    }
-    throw new Error(`Unexpected upstream URL: ${u}`)
-  }
-
-  const jwt = makeFakeJwt({ exp: Math.floor(Date.now() / 1000) + 3600, "https://api.openai.com/auth": { chatgpt_account_id: "acct-img" } })
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-aeon-img-"))
-  const gw = createDotGateway({ port: 0, statePath: path.join(tmpDir, "state.json"), fetchImpl })
-  gw.store.update({ upstreamAuth: { accessToken: jwt, accountId: "acct-img", source: "manual" } })
-  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r))
-  try {
-    const port = gw.server.address().port
-    const key = gw.store.activeCallerKey()
-
-    const genRes = await fetch(`http://127.0.0.1:${port}/v1/images/generations`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
-      body: JSON.stringify({ model: "gpt-image-2", prompt: "a red dot", size: "1024x1024" }),
-    })
-    assert.equal(genRes.status, 200)
-    const genJson = await genRes.json()
-    assert.equal(genJson.data?.[0]?.b64_json, png1x1B64)
-    assert.ok(seenUrls.includes(CHATGPT_CODEX_IMAGES_GEN_URL))
-
-    const editRes = await fetch(`http://127.0.0.1:${port}/v1/images/edits`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
-      body: JSON.stringify({
-        model: "gpt-image-2",
-        prompt: "turn it blue",
-        image: `data:image/png;base64,${png1x1B64}`,
-      }),
-    })
-    assert.equal(editRes.status, 200)
-    const editJson = await editRes.json()
-    assert.equal(editJson.data?.[0]?.b64_json, png1x1B64)
-    assert.ok(seenUrls.includes(CHATGPT_CODEX_IMAGES_EDIT_URL))
-
-    const modelsRes = await fetch(`http://127.0.0.1:${port}/v1/models`, {
-      headers: { Authorization: `Bearer ${key}` },
-    })
-    assert.equal(modelsRes.status, 200)
-    const modelsJson = await modelsRes.json()
-    const imgModel = modelsJson.data.find((m) => m.id === "gpt-image-2")
-    assert.ok(imgModel)
-    assert.equal(imgModel.type, "image")
-    assert.deepEqual(imgModel.output_modalities, ["image"])
-  } finally {
-    gw.server.close()
-    fs.rmSync(tmpDir, { recursive: true, force: true })
-  }
+  const { orbitRoute } = await import("../lib/orbit-native-sidecar.mjs")
+  const route = orbitRoute("responses", { model: parsed.model }, parsed.outputSchemaError)
+  assert.equal(route.blocked.error.code, "invalid_json_schema")
 })
 
 test("Local gateway self-healing port takeover and CSP-safe /health.svg readiness probe", async () => {
@@ -1891,7 +882,7 @@ test("diagnostics retain ten recent requests and propagate stream cancellation",
   const { diagnose, recentRequests } = await import("../lib/diagnostics.mjs")
   const parsed = { protocol: "responses", model: "gpt-6.3-astra" }
   for (let i = 0; i < 11; i++) {
-    await diagnose(String(i), parsed, "Aeon", "high", null, () => Response.json({}))
+    await diagnose(String(i), parsed, "Orbit 文本", "high", null, () => Response.json({}))
   }
   assert.equal(recentRequests().length, 10)
   assert.equal(recentRequests().at(-1).entry, "1")
