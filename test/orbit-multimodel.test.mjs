@@ -222,6 +222,32 @@ test("Magpie forwards images and tools only to the Orbit sidecar, including on f
   assert.equal(chat.mock.callCount(), 0)
 })
 
+test("Magpie and the local gateway preserve Codex thread headers for tool sessions", async t => {
+  const hooks = await CodexAeonPlugin({}, { localProxy: false })
+  const token = makeFakeJwt()
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: token, access: token }))
+  const gateway = await startTestGateway(t)
+  t.after(() => stopOrbitNativeSidecar())
+  const localFetch = globalThis.fetch
+  const observed = []
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(new URL(url).hostname, "127.0.0.1")
+    if (new URL(url).pathname === "/health") return localFetch(url, init)
+    observed.push(init.headers["thread-id"])
+    return Response.json({ output_text: "OK" })
+  })
+  for (const [base, send] of [["https://codex-cloud-backend.chatgpt.com", loaded.fetch], [gateway.baseUrl, localFetch]]) {
+    const response = await send(base + "/v1/responses", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + gateway.callerKey, "Thread-Id": "main" },
+      body: JSON.stringify({ model: "gpt-6.3-astra", tools: [{ type: "function", name: "ping" }], input: "ping" }),
+    })
+    assert.equal(response.status, 200)
+    await response.text()
+  }
+  assert.deepEqual(observed, ["main", "main"])
+})
+
 test("sidecar findSession does not resume across different models", () => {
   const sessionA = { model: "gpt-6.3-astra", effort: "high" }
   const byResponse = new Map([["resp_1", sessionA]])

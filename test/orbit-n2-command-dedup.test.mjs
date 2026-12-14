@@ -579,6 +579,60 @@ test("Requirement 1 (same-turnId steer): follow-up reusing the same Orbit turnId
   assert.equal(r2.json.output_text, "steered_ok");
 });
 
+test("a background description with copied tool history cannot answer the main thread's pending call", async t => {
+  const { httpPort, state } = await startIsolatedPair(t, ({ kind, msg, turnId, send }) => {
+    if (kind === "turn") {
+      send({ id: msg.id, result: { turn: { id: turnId } } });
+      if (turnId === "turn_1") {
+        send({ id: 701, method: "item/tool/call", params: {
+          turnId, callId: "drag", tool: "local__exec_command", arguments: { cmd: "check" },
+        } });
+        return;
+      }
+    }
+    const id = turnId ?? "turn_1";
+    send({ method: "item/completed", params: {
+      turnId: id, item: { type: "agentMessage", text: id },
+    } });
+    send({ method: "turn/completed", params: { turn: { id } } });
+  });
+  const main = {
+    model: "gpt-6.3-astra", tools: BASE_TOOLS, prompt_cache_key: "shared",
+    client_metadata: { thread_id: "main", turn_id: "first" },
+    input: [{ role: "user", content: "check window" }],
+  };
+  const first = await postJson(httpPort, main);
+  const history = [...main.input, ...first.json.output];
+  const result = { type: "function_call_output", call_id: "drag", output: "real" };
+  const background = {
+    ...main, client_metadata: { thread_id: "description" },
+    input: [...history, { ...result, output: "placeholder" }, { role: "user", content: "summarize" }],
+  };
+  const description = await postJson(httpPort, background);
+  assert.equal(description.status, 200);
+  assert.equal(state.peers.length, 2);
+  assert.equal(state.toolReplies.length, 0);
+
+  const output = { ...main, input: [...history, result] };
+  const conflict = await postJson(httpPort, { ...background, previous_response_id: first.json.id });
+  assert.equal(conflict.status, 409);
+  assert.equal(state.toolReplies.length, 0);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await postJson(httpPort, output);
+    assert.equal(response.status, 200);
+    assert.equal(response.json.output_text, "turn_1");
+  }
+  assert.deepEqual(state.toolReplies.map(reply => reply.result.contentItems[0].text), ["real"]);
+
+  const followUp = await postJson(httpPort, {
+    ...main, client_metadata: { thread_id: "main", turn_id: "next" },
+    input: [...output.input, { role: "user", content: "continue" }],
+  });
+  assert.equal(followUp.status, 200);
+  assert.equal(state.peers.length, 2);
+  assert.equal(state.turnAddCount, 3);
+});
+
 function startSameCallPair(t, credentials) {
   return startIsolatedPair(t, ({ kind, msg, turnId, send, peer, state }) => {
     if (kind === "turn") {
@@ -596,6 +650,43 @@ function startSameCallPair(t, credentials) {
     send({ method: "turn/completed", params: { turn: { id } } });
   }, { resolveCredential: ticket => credentials[ticket] });
 }
+
+test("a result without a thread key can resume a unique call or use its response ID", async t => {
+  const { httpPort, state } = await startSameCallPair(t, {
+    test: { accountId: "A", userId: "alice", accessToken: "test" },
+  });
+  const model = "gpt-6.3-astra";
+  const start = { model, tools: BASE_TOOLS, input: "ping" };
+  const output = { model, input: [{ type: "function_call_output", call_id: "same", output: "ok" }] };
+  await postJson(httpPort, { ...start, prompt_cache_key: "main" });
+  assert.equal((await postJson(httpPort, output)).status, 200);
+  const second = await postJson(httpPort, { ...start, client_metadata: { session_id: "second" } });
+  assert.equal((await postJson(httpPort, output)).status, 409);
+  const resumed = await postJson(httpPort, { ...output, previous_response_id: second.json.id });
+  assert.equal(resumed.status, 200);
+  assert.equal(state.toolReplies.length, 2);
+});
+
+test("stateless tool results stay in their own thread even when call IDs collide", async t => {
+  const { httpPort, state } = await startSameCallPair(t, {
+    test: { accountId: "A", userId: "alice", accessToken: "test" },
+  });
+  const model = "gpt-6.3-astra";
+  const start = { model, tools: BASE_TOOLS, input: "ping" };
+  await postJson(httpPort, { ...start, prompt_cache_key: "main" });
+  await postJson(httpPort, { ...start, prompt_cache_key: "background" });
+  const output = { model, input: [{ type: "function_call_output", call_id: "same", output: "ok" }] };
+  for (const key of ["unknown", undefined]) {
+    const denied = await postJson(httpPort, { ...output, prompt_cache_key: key });
+    assert.equal(denied.status, 409);
+  }
+  assert.equal(state.toolReplies.length, 0);
+  for (const key of ["main", "background"]) {
+    const response = await postJson(httpPort, { ...output, prompt_cache_key: key });
+    assert.equal(response.status, 200);
+  }
+  assert.equal(state.toolReplies.length, 2);
+});
 
 test("same call ID stays scoped to its account and user after a token rotation", async t => {
   const { httpPort, state } = await startSameCallPair(t, {

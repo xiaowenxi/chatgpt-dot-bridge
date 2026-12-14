@@ -697,6 +697,8 @@ export function createDotGateway({
           const orbitRes = await diagnose("直连", parsed, "Orbit 工具", resolveNativeEffort(body, directEffort), reqCtl.signal,
             () => executeOrbitNativeResponse({
               body, cred,
+              threadId: req.headers["thread-id"],
+              sessionId: req.headers["session-id"],
               orbitOptions: { effort: directEffort, serviceTier: parsed.serviceTier, contextWindow: parsed.modelContextWindow },
               root,
               signal: reqCtl.signal,

@@ -654,6 +654,8 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
                 return await diagnose("Magpie", parsed, "Orbit 工具", resolveNativeEffort(body, parsed.effort), signal,
                   () => executeOrbitNativeResponse({
                     body, cred: liveCred,
+                    threadId: readHeaderValue(init, input, "thread-id"),
+                    sessionId: readHeaderValue(init, input, "session-id"),
                     root,
                     signal,
                     orbitOptions: {
