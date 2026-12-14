@@ -30,7 +30,7 @@ macOS 终端找不到 `magpie` 时，可把命令中的 `magpie` 换成 `/Applic
 | 图片识别、工具调用 | `/v1/responses` | Orbit 工具，由客户端执行工具并回传结果 |
 | 协议检测、逐个检测已选模型、流式测速 | 控制台 | 向 Orbit 发送实际文本请求，速度按输出长度估算 |
 | 独立生图、改图 | `/v1/images/generations`、`/v1/images/edits`，含省略 `/v1` 的写法 | 暂停，返回 HTTP 400 和 `image_generation_disabled` |
-| 结构化 JSON 输出 | `json_schema`、`json_object` | 暂不支持，返回 HTTP 400 和 `unsupported_response_format`。无效的 Schema 可先触发 `invalid_json_schema` |
+| 结构化 JSON 输出 | `json_schema`、`json_object` | 通用请求返回 HTTP 400 和 `unsupported_response_format`。Magpie 的 Codex 标题和提示词建议有专门处理 |
 | 文件输入、Chat 或 Anthropic 的读图和工具请求 | 对话接口 | 返回 HTTP 400，按错误提示调整输入或接口 |
 
 读图和工具调用支持 `gpt-6.3-astra`、`gpt-6.2-sol`、`gpt-6.2-astra`、`gpt-6.1-terra`、`gpt-6.1-sol`、`gpt-6-sol`、`gpt-6-luna`、`gpt-6-astra`、`gpt-5.6-luna`。图片作为用户消息的 `input_image` 输入，图片内容可用 data URL 传入。[模型清单](lib/constants.mjs)
@@ -40,6 +40,8 @@ macOS 终端找不到 `magpie` 时，可把命令中的 `magpie` 换成 `/Applic
 **续接工具调用**时，客户端可直接提交 `function_call_output` 或 `custom_tool_call_output`。沿用原模型、登录账号和 `call_id`，建议同时传入上一轮的 `previous_response_id`。工具服务重启、会话过期或账号变化时，找不到原会话会返回 HTTP 409 和 `orbit_session_missing`。先核对已执行的操作，再决定如何继续，避免重复执行。
 
 从 0.4.1 起，插件按对话编号区分主对话和后台生成描述的任务。转发 Codex 请求时请保留 `client_metadata.thread_id` 或 `thread-id` 请求头。缺少这两项时，插件依次使用 `client_metadata.session_id`、`session-id` 请求头和 `prompt_cache_key`。同一对话请沿用同一编号。旧客户端全程省略编号时仍可按原方式续接。
+
+**Codex 会话标题和提示词建议**从 0.4.4 起由 Magpie 选择模型。请求到达 Dot 后，插件按 Codex 任务模板识别并检查结果。标题使用独立连接，首次等待 12 秒，超时后再试一次，最多再等 14 秒。提示词建议可以使用工具。工具服务重启后，只有能核对原建议任务及最近一批完整回执时，插件才会自动利用回执生成建议，恢复时关闭工具。Codex 可以返回空建议列表。
 
 **多账号使用**时，Magpie 和网关分别使用各自选中的登录账号。插件启动的工具服务通过私有管道接收本次请求的登录凭证，读图、工具和文本使用同一入口的账号。默认使用本机端口 `14332`，可通过 `CHATGPT_DOT_ORBIT_NATIVE_PORT` 调整。端口被占用时，新进程会选择其他空闲本机端口。
 

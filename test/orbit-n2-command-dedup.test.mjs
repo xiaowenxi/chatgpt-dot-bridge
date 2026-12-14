@@ -202,6 +202,46 @@ test("managed calls keep their live RPC, including after a verified token refres
   assert.deepEqual(state.toolReplies.map(reply => reply.id), [801]);
 });
 
+test("only signed suggestion tasks finish automatically after restart, without tools", async t => {
+  const options = { managed: true, resolveCredential: () => ({ accessToken: "test", accountId: "A" }) };
+  const first = await startIsolatedPair(t, ({ msg, turnId, send }) => {
+    send({ id: msg.id, result: { turn: { id: turnId } } });
+    send({ id: 801, method: "item/tool/call", params: {
+      turnId, callId: "one", tool: "local__exec_command", arguments: { cmd: "read-issue" },
+    } });
+  }, options);
+  const prompt = "# Overview\n\nGenerate 0 to 3 hyperpersonalized suggestions for what this user can do with Codex in this local project: /tmp";
+  const start = { model: "gpt-6.3-astra", tools: BASE_TOOLS, prompt_cache_key: "suggestion" };
+  async function exchange(content) {
+    const input = [{ role: "user", content }];
+    const issued = await postJson(first.httpPort, { ...start, input });
+    const call = issued.json.output.find(item => item.type === "function_call");
+    return [call, { type: "function_call_output", call_id: call.call_id, output: "FILE-317" }];
+  }
+  const ordinary = await exchange("get issue");
+  const signed = await exchange(prompt);
+  const second = await startIsolatedPair(t, ({ msg, turnId, send }) => {
+    send({ id: msg.id, result: { turn: { id: turnId } } });
+    send({ method: "item/completed", params: { turnId, item: { type: "agentMessage", text: '{"suggestions":[]}' } } });
+    send({ method: "turn/completed", params: { turn: { id: turnId } } });
+  }, options);
+  const resume = (items, content = prompt) => postJson(second.httpPort, {
+    ...start, input: [{ role: "user", content }, ...items],
+  });
+  assert.equal((await resume(ordinary)).status, 400);
+  assert.equal((await resume(signed, prompt + " changed")).status, 400);
+  assert.equal((await resume(signed.slice(1))).status, 400);
+  for (let i = 0; i < 2; i++) {
+    const result = await resume(signed);
+    assert.equal(result.status, 200);
+    assert.deepEqual(JSON.parse(result.json.output_text), { suggestions: [] });
+  }
+  assert.equal(second.state.turnAddCount, 1);
+  const params = method => second.state.rpcs.find(rpc => rpc.method === method).params;
+  assert.deepEqual(params("thread/start").dynamicTools, []);
+  assert.match(params("turn/addUserMessage").input[0].text, /FILE-317/);
+});
+
 test("managed restart verifies the batch, recovers once, and refuses a repeated command", async t => {
   const identity = { accessToken: "fake-token", accountId: "A", userId: "alice" };
   const credentials = {

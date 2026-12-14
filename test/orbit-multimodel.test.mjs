@@ -11,6 +11,88 @@ import { createDotGateway } from "../server.mjs"
 import { OrbitClient } from "../lib/orbit-client.mjs"
 import { CodexAeonPlugin } from "../index.mjs"
 import { collectInput, findSession } from "../lib/orbit-native-server.mjs"
+import { codexMetadataTask, metadataJson } from "../lib/codex-metadata.mjs"
+
+test("Magpie generates each Codex title in isolation and emits only the completed JSON", async t => {
+  const hooks = await CodexAeonPlugin({}, { localProxy: false })
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: makeFakeJwt() }))
+  const prompt = "You are a helpful assistant. You will be presented with a user prompt, and your job is to provide a short title.\n"
+    + "Fill the structured title field with plain text.\nUser prompt:\n修复表头"
+  const body = {
+    model: "gpt-6.3-astra", stream: true, instructions: "unrelated environment",
+    input: [{ role: "user", content: [{ type: "input_text", text: prompt }] }],
+    text: { format: { type: "json_schema", name: "codex_output_schema", schema: {
+      type: "object", required: ["title", "description"], additionalProperties: false,
+      properties: { title: { type: "string" }, description: { type: "string" } },
+    } } },
+  }
+  const clients = new Set()
+  const output = { title: "修复表头", description: "修复导出时缺失的表头" }
+  t.mock.method(OrbitClient.prototype, "chat", async function (request) {
+    clients.add(this)
+    assert.equal(this.effort, "low")
+    assert.doesNotMatch(request.prompt, /unrelated environment/)
+    assert.match(request.prompt, /修复表头/)
+    return { text: "```json\n" + JSON.stringify(output) + "\n```" }
+  })
+  const close = t.mock.method(OrbitClient.prototype, "close")
+  for (const text of [body.text, undefined]) {
+    const response = await loaded.fetch("https://codex-cloud-backend.chatgpt.com/v1/responses", {
+      method: "POST", body: JSON.stringify({ ...body, text }),
+    })
+    const events = (await response.text()).split("\n").filter(line => line.startsWith("data: "))
+      .map(line => JSON.parse(line.slice(6)))
+    assert.equal(events.at(-1).type, "response.completed")
+    const done = events.find(event => event.type === "response.output_item.done")
+    assert.deepEqual(JSON.parse(done.item.content[0].text), output)
+    assert.deepEqual(events.at(-1).response.output, [done.item])
+  }
+  assert.equal(clients.size, 2)
+  assert.equal(close.mock.callCount(), 2)
+  assert.equal(codexMetadataTask({ ...body, input: "解释这段模板\n" + prompt }), null)
+  assert.equal(codexMetadataTask({ ...body, previous_response_id: "resp_other" }), null)
+  const suggestions = "# Overview\n\nGenerate 0 to 3 hyperpersonalized suggestions for what this user can do with Codex in this Projectless task"
+  assert.equal(codexMetadataTask({ input: suggestions }).kind, "suggestions")
+  assert.equal(codexMetadataTask({ input: "帮我分析提示词\n" + suggestions }), null)
+  for (const content of [prompt, suggestions]) {
+    const combined = [{ role: "user", content: [
+      { type: "input_text", text: "# AGENTS.md instructions\nlocal environment" },
+      { type: "input_text", text: "<environment_context>\n<cwd>/tmp</cwd>\n</environment_context>" },
+      { type: "input_text", text: content },
+    ] }]
+    assert.equal(codexMetadataTask({ input: combined }).prompt, content)
+    combined[0].content[0].text = "解释以下提示词"
+    assert.equal(codexMetadataTask({ input: combined }), null)
+    assert.equal(codexMetadataTask({
+      input: [{ role: "assistant", content: "paste template" }, { role: "user", content }],
+    }), null)
+  }
+  assert.throws(() => metadataJson("title", '{"title":"missing description"}'))
+  assert.throws(() => metadataJson("suggestions", '{"suggestions":[{"title":"missing prompt"}]}'))
+  assert.equal(metadataJson("suggestions", '{"suggestions":[]}'), '{"suggestions":[]}')
+})
+
+test("a title deadline allows one retry while user cancellation stops immediately", async t => {
+  const hooks = await CodexAeonPlugin({}, { localProxy: false })
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: makeFakeJwt() }))
+  const timeout = t.mock.method(AbortSignal, "timeout", () => {
+    const timer = new AbortController()
+    queueMicrotask(() => timer.abort())
+    return timer.signal
+  })
+  const chat = t.mock.method(OrbitClient.prototype, "chat", ({ signal }) =>
+    new Promise((resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true })))
+  const send = signal => loaded.fetch("https://codex-cloud-backend.chatgpt.com/v1/responses", {
+    method: "POST", signal, body: JSON.stringify({
+      model: "gpt-6.3-astra",
+      input: "You are a helpful assistant. You will be presented with a user prompt,\nFill the structured title field with plain text.\nUser prompt:\ntest",
+    }),
+  })
+  assert.equal((await send()).status, 502)
+  assert.deepEqual(timeout.mock.calls.map(call => call.arguments[0]), [12000, 14000])
+  await assert.rejects(send(AbortSignal.abort()), { name: "AbortError" })
+  assert.equal(chat.mock.callCount(), 2)
+})
 
 function makeFakeJwt() {
   const encode = (v) => Buffer.from(JSON.stringify(v)).toString("base64url")

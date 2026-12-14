@@ -1,4 +1,5 @@
 import { diagnose } from "./lib/diagnostics.mjs"
+import { codexMetadataTask, metadataRequest } from "./lib/codex-metadata.mjs"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import {
@@ -623,6 +624,8 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
               headerContextWindow: readHeaderValue(init, input, "x-codex-context-window"),
             }
 
+            const metadata = isResponses ? codexMetadataTask(body) : null
+            if (metadata) body = metadataRequest(body, metadata)
             let parsed
             if (isResponses) {
               parsed = parseResponsesRequest(body, defaults)
@@ -667,7 +670,7 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
               }
               return await diagnose("Magpie", parsed, "Orbit 文本", parsed.effort, signal,
                 onComplete => executeOrbitRequest({
-                  protocol, body, cred: liveCred, signal,
+                  protocol, body, cred: liveCred, signal, metadataKind: metadata?.kind,
                   effort: parsed.effort || getOrbitEffort(magpie),
                   serviceTier: parsed.serviceTier,
                   contextWindow: parsed.modelContextWindow,
