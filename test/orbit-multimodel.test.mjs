@@ -321,7 +321,7 @@ test("plugin and gateway reject unsupported output formats and resume tools with
     }
     for (const type of ["function_call_output", "custom_tool_call_output"]) {
       const res = await post("responses", { input: [{ type, call_id: "unknown", output: "test" }] })
-      assert.equal(res.status, 409)
+      assert.equal(res.status, 400)
       assert.equal((await res.json()).error.code, "orbit_session_missing")
     }
   }

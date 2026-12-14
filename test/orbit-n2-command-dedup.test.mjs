@@ -14,7 +14,7 @@ import {
 import { executeOrbitNativeResponse } from "../lib/orbit-native-sidecar.mjs";
 import { classifyProtocolError } from "../lib/translator.mjs";
 
-async function startIsolatedPair(t, onOrbitMessage, { collectMs = 20, resolveCredential } = {}) {
+async function startIsolatedPair(t, onOrbitMessage, { collectMs = 20, resolveCredential, managed = false } = {}) {
   const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
   await once(wss, "listening");
   const wsPort = wss.address().port;
@@ -61,6 +61,7 @@ async function startIsolatedPair(t, onOrbitMessage, { collectMs = 20, resolveCre
   const store = createSessionStore();
   const server = createSidecarServer({
     sweepIntervalMs: 0,
+    managed,
     resolveCredential,
     wsUrl: `ws://127.0.0.1:${wsPort}`,
     collectMs,
@@ -175,6 +176,124 @@ const BASE_TOOLS = [
   { type: "function", name: "exec_command", parameters: { type: "object", properties: { cmd: { type: "string" } } } },
   { type: "function", name: "write_stdin", parameters: { type: "object", properties: { session_id: { type: "number" } } } },
 ];
+
+test("managed calls keep their live RPC, including after a verified token refresh", async t => {
+  let accessToken = "before";
+  const { httpPort, state } = await startIsolatedPair(t, ({ kind, turnId, msg, send }) => {
+    if (kind === "turn") {
+      send({ id: msg.id, result: { turn: { id: turnId } } });
+      send({ id: 801, method: "item/tool/call", params: {
+        turnId, tool: "local__exec_command", callId: "original", arguments: { cmd: "count" },
+      } });
+      return;
+    }
+    send({ method: "item/completed", params: { turnId: "turn_1", item: { type: "agentMessage", text: "ok" } } });
+    send({ method: "turn/completed", params: { turn: { id: "turn_1" } } });
+  }, { managed: true, resolveCredential: () => ({ accessToken, loginId: "verified" }) });
+  const start = { model: "gpt-6.3-astra", tools: BASE_TOOLS, prompt_cache_key: "main", input: "count" };
+  const first = await postJson(httpPort, { ...start, stream: true });
+  const [call] = parseSseCallsAndText(first.raw).calls;
+  accessToken = "after";
+  const input = [{ type: "function_call_output", call_id: call.call_id, output: "once" }];
+  for (let i = 0; i < 2; i++) {
+    const result = await postJson(httpPort, { ...start, input });
+    assert.equal(result.json.output_text, "ok");
+  }
+  assert.deepEqual(state.toolReplies.map(reply => reply.id), [801]);
+});
+
+test("managed restart verifies the batch, recovers once, and refuses a repeated command", async t => {
+  const identity = { accessToken: "fake-token", accountId: "A", userId: "alice" };
+  const credentials = {
+    test: { ...identity, loginId: "new-host" },
+    account: { ...identity, accountId: "B" },
+    user: { ...identity, userId: "bob" },
+    token: { ...identity, accessToken: "other-token" },
+  };
+  const command = { tool: "local__exec_command", arguments: { cmd: "count-once" } };
+  const first = await startIsolatedPair(t, ({ msg, turnId, send }) => {
+    send({ id: msg.id, result: { turn: { id: turnId } } });
+    send({ id: 801, method: "item/tool/call", params: { turnId, callId: "one", ...command } });
+    send({ id: 802, method: "item/tool/call", params: {
+      turnId, callId: "two", tool: "local__write_stdin", arguments: { session_id: 7 },
+    } });
+  }, { managed: true, resolveCredential: () => ({ ...identity, loginId: "old-host" }) });
+  const start = {
+    model: "gpt-6.3-astra", prompt_cache_key: "main", tools: BASE_TOOLS,
+    input: [{ role: "user", content: "count" }],
+  };
+  const issued = await postJson(first.httpPort, start);
+  const calls = issued.json.output.filter(item => item.type === "function_call");
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every(call => call.call_id.startsWith("call_dot1_")));
+  for (const session of first.store.sessions) session.close();
+  const results = calls.map((call, index) => ({
+    type: "function_call_output", call_id: call.call_id, output: index ? "still running" : "exit 0, counter=1",
+  }));
+  const history = [...start.input, ...calls, ...results];
+  const options = { managed: true, resolveCredential: ticket => credentials[ticket] };
+  const { httpPort, state } = await startIsolatedPair(t, ({ kind, msg, turnId, send }) => {
+    if (kind === "turn") {
+      send({ id: msg.id, result: { turn: { id: turnId } } });
+      send({ id: 803, method: "item/tool/call", params: {
+        ...command, turnId, callId: "repeat", arguments: { cmd: "count-once", yield_time_ms: 10 },
+      } });
+      return;
+    }
+    send({ method: "item/completed", params: { turnId: "turn_1", item: { type: "agentMessage", text: "recovered" } } });
+    send({ method: "turn/completed", params: { turn: { id: "turn_1" } } });
+  }, options);
+  const orphan = await postJson(httpPort, { ...start, input: history });
+  assert.equal(orphan.status, 400);
+  assert.equal(orphan.json.error.code, "orbit_session_missing");
+  const user = { role: "user", content: "继续" };
+  const next = { ...start, input: [...history, user] };
+  for (const ticket of ["account", "user", "token"]) {
+    assert.equal((await postJson(httpPort, next, ticket)).status, 400);
+  }
+  for (const change of [
+    { model: "gpt-6.2-astra" }, { prompt_cache_key: "background" },
+    { previous_response_id: "resp_orbit_tool_wrong" },
+    { input: [...history.slice(0, -1), user] },
+    { input: [...history, { ...results[0], call_id: "unrelated" }, user] },
+    { input: [...start.input, { ...results[0], call_id: "legacy" }, user] },
+    { input: [...history, results[0], user] },
+    { input: [...start.input, { ...calls[0], arguments: "{}" }, calls[1], ...results, user] },
+    { input: [...history, { role: "developer", content: "status" }] },
+  ]) {
+    assert.equal((await postJson(httpPort, { ...next, ...change })).status, 400);
+  }
+  assert.equal(state.peers.length, 0);
+  for (let i = 0; i < 2; i++) {
+    const answer = await postJson(httpPort, next);
+    assert.equal(answer.status, 200);
+    assert.equal(answer.json.output_text, "recovered");
+    assert.ok(!answer.json.output.some(item => item.type === "function_call"));
+  }
+  const prompt = state.rpcs.find(rpc => rpc.method === "turn/addUserMessage").params.input[0].text;
+  assert.match(prompt, /exit 0, counter=1/);
+  assert.match(prompt, /still running/);
+  assert.equal(state.turnAddCount, 1);
+  assert.deepEqual(state.toolReplies.map(reply => [reply.id, reply.result.success]), [[803, false]]);
+
+  const imagePair = await startIsolatedPair(t, ({ msg, turnId, send }) => {
+    send({ id: msg.id, result: { turn: { id: turnId } } });
+    send({ method: "turn/completed", params: { turn: { id: turnId } } });
+  }, options);
+  const image = { type: "input_image", image_url: "data:image/png;base64,AAAA" };
+  const answer = await postJson(imagePair.httpPort, {
+    ...start, input: [...history, image], previous_response_id: issued.json.id,
+  });
+  assert.equal(answer.status, 200);
+  const input = imagePair.state.rpcs.find(rpc => rpc.method === "turn/addUserMessage").params.input;
+  assert.equal(input.at(-1).url, image.image_url);
+  const description = await postJson(imagePair.httpPort, {
+    ...next, prompt_cache_key: "background", tools: [],
+  });
+  assert.equal(description.status, 200);
+  const summary = imagePair.state.rpcs.findLast(rpc => rpc.method === "turn/addUserMessage");
+  assert.doesNotMatch(JSON.stringify(summary.params.input), /counter=1|still running/);
+});
 
 test("Requirement 4: status notification parsing preserves ordinary developer instructions and blocks old-user fallback", () => {
   assert.equal(isStatusNotificationItem({ role: "developer", content: "<command_sessions>running 31687</command_sessions>" }), true);
