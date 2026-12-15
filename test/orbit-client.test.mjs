@@ -1,10 +1,60 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { createServer } from "node:http";
+import { orbitProxy } from "../lib/orbit-proxy.mjs";
+import { OrbitSession } from "../lib/orbit-native-server.mjs";
 import { WebSocketServer } from "ws";
 import {
   OrbitClient, DEFAULT_ORBIT_MODEL as model, executeOrbitRequest, requestToPrompt,
 } from "../lib/orbit-client.mjs";
+
+test("Orbit respects environment proxy precedence, exclusions and invalid settings", () => {
+  const url = "wss://api.example.com/";
+  const env = { HTTP_PROXY: "http://a:8080", HTTPS_PROXY: "https://b:9443" };
+  assert.equal(orbitProxy(url, {}), null);
+  assert.equal(orbitProxy(url, env).host, "b:9443");
+  assert.equal(orbitProxy(url, { http_proxy: env.HTTP_PROXY }).host, "a:8080");
+  assert.equal(orbitProxy(url, { MAGPIE_HTTPS_PROXY: env.HTTPS_PROXY }).host, "b:9443");
+  assert.equal(orbitProxy(url, { MAGPIE_all_proxy: "http://all", HTTP_PROXY: env.HTTP_PROXY }).host, "all");
+  assert.equal(orbitProxy(url, { ALL_PROXY: "socks5://unused", MAGPIE_HTTP_PROXY: env.HTTP_PROXY }).host, "a:8080");
+  assert.equal(orbitProxy(url, { ...env, MAGPIE_NO_PROXY: ".example.com" }), null);
+  assert.equal(orbitProxy(url, { ...env, https_proxy: "http://lower" }).host, "lower");
+  for (const no_proxy of ["*", "host,.example.com", "api.example.com:443", "*.example.com"]) {
+    assert.equal(orbitProxy(url, { ...env, no_proxy }), null);
+  }
+  assert.ok(orbitProxy(url, { ...env, NO_PROXY: "api.example.com:80,.ample.com" }));
+  for (const host of ["localhost", "127.0.0.1", "[::1]"]) assert.equal(orbitProxy("ws://" + host, env), null);
+  assert.throws(() => orbitProxy(url, { HTTPS_PROXY: "socks://secret@host" }),
+    error => error.message.includes("HTTPS_PROXY") && !error.message.includes("secret"));
+});
+
+test("both Orbit clients tunnel through CONNECT and surface proxy rejection without sending the token", async t => {
+  const proxy = createServer();
+  const requests = [];
+  proxy.on("connect", (request, socket) => {
+    requests.push([request.url, request.headers.authorization]);
+    socket.end("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n");
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  t.after(() => proxy.close());
+  const env = { ...process.env };
+  for (const name of Object.keys(env)) {
+    if (/^(MAGPIE_)?(NO|ALL|HTTP|HTTPS)_PROXY$/i.test(name)) delete env[name];
+  }
+  env.MAGPIE_HTTPS_PROXY = "http://127.0.0.1:" + proxy.address().port;
+  const original = process.env;
+  process.env = env;
+  t.after(() => { process.env = original; });
+  const cred = { accessToken: "test-only" };
+  const url = "wss://orbit-probe.invalid/";
+  await assert.rejects(new OrbitClient(cred, { url }).connect(), /407/);
+  await assert.rejects(new OrbitSession({ cred, wsUrl: url }).connect(), /407/);
+  process.env.MAGPIE_NO_PROXY = "orbit-probe.invalid:443";
+  assert.equal(orbitProxy(url), null);
+  assert.deepEqual(requests, [["orbit-probe.invalid:443", undefined], ["orbit-probe.invalid:443", undefined]]);
+});
 
 async function backend(t, { rejectFirst = false, turnError = false } = {}) {
   const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });

@@ -6,6 +6,7 @@ import { readLocalCodexAuth } from "../lib/auth.mjs";
 import {
   DEFAULT_ORBIT_EFFORT, DEFAULT_ORBIT_MODEL, ORBIT_WS_URL, buildOrbitHeaders,
 } from "../lib/orbit-client.mjs";
+import { orbitSocketOptions } from "../lib/orbit-proxy.mjs";
 
 const usage = `Usage: node tools/orbit-tools-probe.mjs [--model MODEL] [--effort LEVEL] [--prompt TEXT]
 
@@ -49,7 +50,7 @@ const toolSpec = {
   },
 };
 
-const ws = new WebSocket(ORBIT_WS_URL, { headers: buildOrbitHeaders(auth) });
+const ws = new WebSocket(ORBIT_WS_URL, orbitSocketOptions(ORBIT_WS_URL, buildOrbitHeaders(auth)));
 const pending = new Map();
 let seq = 0;
 let threadId = null;

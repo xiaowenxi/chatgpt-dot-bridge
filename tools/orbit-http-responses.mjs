@@ -13,6 +13,7 @@ import { readLocalCodexAuth } from "../lib/auth.mjs";
 import {
   ORBIT_WS_URL, buildOrbitHeaders, buildThreadStartParams,
 } from "../lib/orbit-client.mjs";
+import { orbitSocketOptions } from "../lib/orbit-proxy.mjs";
 import { ToolHost, buildDeveloperInstructions } from "../lib/tool-host.mjs";
 
 const MODEL = "gpt-6.3-astra";
@@ -186,7 +187,7 @@ function sendSse(res, { text, model }) {
 }
 
 async function runOrbit({ prompt, specs, requestId }) {
-  const ws = new WebSocket(ORBIT_WS_URL, { headers: buildOrbitHeaders(auth) });
+  const ws = new WebSocket(ORBIT_WS_URL, orbitSocketOptions(ORBIT_WS_URL, buildOrbitHeaders(auth)));
   const pending = new Map();
   let seq = 0;
   let turnId = null;

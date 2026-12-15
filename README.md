@@ -22,6 +22,10 @@ macOS 终端找不到 `magpie` 时，可把命令中的 `magpie` 换成 `/Applic
 3. 在 Magpie 中选择 **ChatGPT Dot** 下的模型，例如 `gpt-6.3-astra`。发送“只回复 OK”，在 ChatGPT Dot 控制台展开「最近 10 次请求」，按时间和模型核对通道、状态。
 4. 如需本地网关，在 ChatGPT Dot 页面点「同步本机登录」或设置访问令牌。使用页面显示的地址及「访问密钥」里的 `cae_…`。默认 OpenAI 基址为 `http://127.0.0.1:14326/v1`，Anthropic 基址为 `http://127.0.0.1:14326`。关闭 `local_proxy` 可停用本地网关和控制台。
 
+**代理和 Windows 工作目录（0.4.5）**　只使用代理环境变量时，请在启动 Magpie 前设置 `HTTPS_PROXY`，例如 `http://127.0.0.1:7890`。Orbit 加密连接按 `HTTPS_PROXY`、`ALL_PROXY`、`HTTP_PROXY` 的顺序选用 HTTP 或 HTTPS 代理。每项先查标准变量，再查 Magpie 传入的同名变量（如 `MAGPIE_HTTPS_PROXY`），同名变量优先用小写。`NO_PROXY` 或 `MAGPIE_NO_PROXY` 可填逗号分隔的主机名、带端口的主机名、`.example.com` 或 `*`。代理失败时会返回错误。本机工具服务始终直连。更改环境变量后请重新启动 Magpie。
+
+Windows 工具服务使用插件工作目录启动，支持 `cwd: D:\项目` 和 `cwd: D:/项目`。如需指定 Node.js，请将 `CHATGPT_DOT_NODE` 设为 `node.exe` 的完整路径。
+
 ## 接口与支持范围
 
 | 请求 | 接口 | 行为 |

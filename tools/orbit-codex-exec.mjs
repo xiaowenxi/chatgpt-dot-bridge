@@ -9,6 +9,7 @@ import { readLocalCodexAuth } from "../lib/auth.mjs";
 import {
   DEFAULT_ORBIT_EFFORT, DEFAULT_ORBIT_MODEL, ORBIT_WS_URL, buildOrbitHeaders,
 } from "../lib/orbit-client.mjs";
+import { orbitSocketOptions } from "../lib/orbit-proxy.mjs";
 import { ToolHost, buildDeveloperInstructions } from "../lib/tool-host.mjs";
 
 const usage = `Usage:
@@ -145,7 +146,7 @@ function startProxy() {
       allowCommand: !values["no-command"],
       maxRewriteLines,
     });
-    const upstream = new WebSocket(ORBIT_WS_URL, { headers: buildOrbitHeaders(auth) });
+    const upstream = new WebSocket(ORBIT_WS_URL, orbitSocketOptions(ORBIT_WS_URL, buildOrbitHeaders(auth)));
     const queue = [];
     let upstreamOpen = false;
     let closed = false;

@@ -4,7 +4,18 @@ import os from "node:os"
 import path from "node:path"
 import test from "node:test"
 
-import { defaultOrbitWorkspaceRoot, resolveOrbitToolsRoot } from "../lib/orbit-tools-bridge.mjs"
+import { defaultOrbitWorkspaceRoot, labelledWorkingDirectory, resolveOrbitToolsRoot } from "../lib/orbit-tools-bridge.mjs"
+
+test("labelled working directories accept Windows drives and still require an absolute path", t => {
+  assert.equal(labelledWorkingDirectory('cwd: "D:\\项目 甲\\src"\r\n'), "D:\\项目 甲\\src")
+  assert.equal(labelledWorkingDirectory("working_directory=c:/work\r\nnext"), "c:/work")
+  assert.equal(labelledWorkingDirectory("cwd: \\\\wsl.localhost\\Ubuntu\\src"), "\\\\wsl.localhost\\Ubuntu\\src")
+  assert.equal(labelledWorkingDirectory("workdir: D:relative"), undefined)
+  const { base } = withTempDefaultRoot(t)
+  assert.equal(resolveOrbitToolsRoot({ input: "cwd: " + base }), fs.realpathSync(base))
+  assert.throws(() => resolveOrbitToolsRoot({ input: "cwd: " + path.parse(base).root }), { httpStatus: 400 })
+  assert.throws(() => resolveOrbitToolsRoot({ input: "cwd: " + os.homedir() }), { httpStatus: 400 })
+})
 
 function withTempDefaultRoot(t) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "orbit-default-root-"))
@@ -26,7 +37,7 @@ test("defaultOrbitWorkspaceRoot creates directory with mode 0o700 and returns re
   assert.equal(root, fs.realpathSync(target))
   const stat = fs.statSync(root)
   assert.equal(stat.isDirectory(), true)
-  assert.equal(stat.mode & 0o777, 0o700)
+  if (process.platform !== "win32") assert.equal(stat.mode & 0o777, 0o700)
 })
 
 test("resolveOrbitToolsRoot falls back to defaultOrbitWorkspaceRoot when request has no cwd", (t) => {

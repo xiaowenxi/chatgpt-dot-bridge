@@ -1,6 +1,6 @@
 {
   "name": "chatgpt-dot-bridge",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "description": "Unofficial Magpie plugin for ChatGPT Dot using your ChatGPT (Codex) login, with a local OpenAI/Anthropic gateway and test console.",
   "type": "module",
   "main": "./opencode.mjs",
@@ -101,6 +101,8 @@
     "url": "https://github.com/xiaowenxi/chatgpt-dot-bridge/issues"
   },
   "dependencies": {
+    "https-proxy-agent": "^9.1.0",
+    "undici": "^7.30.5",
     "ws": "^8.23.2"
   }
 }
