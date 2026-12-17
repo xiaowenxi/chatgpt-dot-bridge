@@ -1,4 +1,4 @@
-import { diagnose, recentRequests } from "./lib/diagnostics.mjs"
+import { diagnose, logEffortDowngrade, recentRequests } from "./lib/diagnostics.mjs"
 import http from "node:http"
 import fs from "node:fs"
 import path from "node:path"
@@ -522,7 +522,9 @@ export function createDotGateway({
           if (isImageGenerationModel(model)) return sendJSON(res, 400, { error: IMAGE_DISABLED_ERROR.message })
           const cred = await getUpstreamCred(reqCtl.signal)
           if (!cred) return sendJSON(res, 401, { error: "未检测到 Codex 上游登录凭据" })
-          const effort = clampEffortForModel(model, normalizeEffort(body.effort, streaming ? state.defaultEffort : "low"))
+          const requestedEffort = normalizeEffort(body.effort, streaming ? state.defaultEffort : "low")
+          const effort = clampEffortForModel(model, requestedEffort)
+          logEffortDowngrade("orbit", model, requestedEffort, effort)
           const serviceTier = normalizeServiceTier(body.serviceTier ?? body.service_tier,
             normalizeServiceTier(state.defaultServiceTier, null))
           const prompt = streaming
@@ -554,7 +556,7 @@ export function createDotGateway({
             contextWindow: state.maxContextWindow !== false ? MAX_MODEL_CONTEXT_WINDOW : null,
           })
           try {
-            const parsed = { model, protocol: "responses", explicitEffort: !!body.effort, requestedEffort: body.effort }
+            const parsed = { model, protocol: "responses", explicitEffort: !!body.effort, requestedEffort }
             const signal = reqCtl.signal
             const { text } = await diagnose(streaming ? "流式测速" : "协议检测", parsed, "Orbit 文本", effort, signal,
               () => client.chat({ model, prompt, signal, onDelta }))
@@ -685,7 +687,7 @@ export function createDotGateway({
           return await pipeWebResponse(blocked, res, req)
         }
         const useConfiguredEffort = parsed.explicitEffort || ["ultra", "persistent"].includes(s.defaultEffort)
-        const directEffort = useConfiguredEffort ? parsed.effort : undefined
+        const directEffort = useConfiguredEffort ? parsed.requestedEffort : undefined
         if (route.native) {
           let configuredRoot = orbitToolsRoot
           if (!configuredRoot) {
@@ -706,7 +708,9 @@ export function createDotGateway({
           await pipeWebResponse(orbitRes, res, req)
           return
         }
-        const textEffort = directEffort ?? clampEffortForModel(parsed.model, resolveOrbitEffort(orbitEffort ?? s.orbitEffort))
+        const requestedEffort = directEffort ?? resolveOrbitEffort(orbitEffort ?? s.orbitEffort)
+        const textEffort = clampEffortForModel(parsed.model, requestedEffort)
+        logEffortDowngrade("orbit", parsed.model, requestedEffort, textEffort)
         const orbitRes = await diagnose("直连", parsed, "Orbit 文本", textEffort, reqCtl.signal,
           onComplete => executeOrbitRequest({
             protocol: proto, body, cred, client: orbitClient, signal: reqCtl.signal,

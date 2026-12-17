@@ -1,4 +1,4 @@
-import { diagnose } from "./lib/diagnostics.mjs"
+import { diagnose, logEffortDowngrade } from "./lib/diagnostics.mjs"
 import { codexMetadataTask, metadataRequest } from "./lib/codex-metadata.mjs"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -654,7 +654,7 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
                 if (defaultRoot && root === defaultRoot) {
                   console.log(`[orbit-native] root_source=default root=${root}`)
                 }
-                return await diagnose("Magpie", parsed, "Orbit 工具", resolveNativeEffort(body, parsed.effort), signal,
+                return await diagnose("Magpie", parsed, "Orbit 工具", resolveNativeEffort(body, parsed.requestedEffort), signal,
                   () => executeOrbitNativeResponse({
                     body, cred: liveCred,
                     threadId: readHeaderValue(init, input, "thread-id"),
@@ -664,10 +664,11 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
                     orbitOptions: {
                       serviceTier: parsed.serviceTier,
                       contextWindow: parsed.modelContextWindow,
-                      effort: parsed.effort,
+                      effort: parsed.requestedEffort,
                     },
                   }))
               }
+              logEffortDowngrade("orbit", parsed.model, parsed.requestedEffort, parsed.effort)
               return await diagnose("Magpie", parsed, "Orbit 文本", parsed.effort, signal,
                 onComplete => executeOrbitRequest({
                   protocol, body, cred: liveCred, signal, metadataKind: metadata?.kind,

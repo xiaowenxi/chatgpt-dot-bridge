@@ -7,6 +7,7 @@ import {
   getSharedOrbitClient,
 } from "../lib/orbit-client.mjs";
 import { resolveEffort } from "../lib/orbit-native-server.mjs";
+import { executeOrbitNativeResponse } from "../lib/orbit-native-sidecar.mjs";
 
 test("applyOrbitTurnOptions adds valid serviceTier and model_context_window without mutating base params", () => {
   const base = buildThreadStartParams("gpt-6.2-astra", "max");
@@ -79,20 +80,50 @@ test("getSharedOrbitClient resets threadId when serviceTier or contextWindow cha
   assert.equal(c1.threadId, null);
 });
 
-test("extended native effort requires an explicit opt-in and 6.3 Astra", t => {
-  const key = "CHATGPT_DOT_ORBIT_EXTENDED_EFFORT";
-  const previous = process.env[key];
-  t.after(() => {
-    if (previous === undefined) delete process.env[key];
-    else process.env[key] = previous;
-  });
+test("native body and header efforts default to the model's supported levels", () => {
   for (const effort of ["ultra", "persistent"]) {
-    const body = { model: "gpt-6.3-astra", reasoning: { effort } };
-    delete process.env[key];
-    assert.equal(resolveEffort(body), "max");
-    process.env[key] = "1";
-    assert.equal(resolveEffort(body), effort);
-    assert.equal(resolveEffort({ model: body.model }, effort), effort);
-    assert.equal(resolveEffort({ ...body, model: "gpt-6.2-sol" }), "max");
+    for (const model of ["gpt-6.3-astra", "codex-aeon/gpt-6.3-astra", "codex/gpt-6.3-astra"]) {
+      assert.equal(resolveEffort({ model, reasoning: { effort } }, "low"), effort);
+      assert.equal(resolveEffort({ model }, effort), effort);
+    }
+    const model = "gpt-6.2-sol";
+    assert.equal(resolveEffort({ model, reasoning: { effort } }), "max");
+    assert.equal(resolveEffort({ model }, effort), "max");
   }
+});
+
+test("native logs and outgoing requests agree on extended effort and downgrades", async t => {
+  const send = t.mock.method(globalThis, "fetch", async () => Response.json({}));
+  const logs = [];
+  const request = (body, effort) => executeOrbitNativeResponse({
+    body,
+    root: process.cwd(),
+    orbitOptions: { effort },
+    connect: async () => ({ targetPort: 14332, ticket: "local-test" }),
+    log: line => logs.push(line),
+  });
+
+  await request({ model: "gpt-6.3-astra", reasoning: { effort: "ultra" } });
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /effort=ultra tier=default/);
+  assert.doesNotMatch(logs[0], /effort_requested|档位降级/);
+  assert.equal(JSON.parse(send.mock.calls[0].arguments[1].body).reasoning.effort, "ultra");
+
+  logs.length = 0;
+  const body = { model: "gpt-6.2-sol", reasoning: { effort: "ultra", summary: "auto" } };
+  await request(body, "low");
+  assert.equal(logs.length, 2);
+  assert.match(logs[0], /effort=max .* effort_requested=ultra$/);
+  assert.equal(logs[1], "[orbit-native] 档位降级：请求 ultra，实际 max（模型 gpt-6.2-sol 不支持 ultra）");
+  const outgoing = send.mock.calls[1].arguments[1];
+  assert.deepEqual(JSON.parse(outgoing.body).reasoning, { effort: "max", summary: "auto" });
+  assert.equal(outgoing.headers["x-orbit-effort"], "max");
+  assert.equal(body.reasoning.effort, "ultra");
+
+  logs.length = 0;
+  await request({ model: "gpt-6.2-sol" }, "persistent");
+  assert.equal(logs.length, 2);
+  assert.match(logs[0], /effort=max .* effort_requested=persistent$/);
+  assert.match(logs[1], /请求 persistent，实际 max/);
+  assert.equal(send.mock.calls[2].arguments[1].headers["x-orbit-effort"], "max");
 });

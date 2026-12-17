@@ -182,9 +182,33 @@ test("orbitNativeRequestInfo enables allowlisted models, disables others, and pa
   assert.equal(orbitNativeRequestInfo({ model: "gpt-6.3-astra", reasoning: { effort: "low" } }).effort, "low")
   assert.equal(orbitNativeRequestInfo({ model: "gpt-6.3-astra", reasoning: { effort: "xhigh" } }).effort, "xhigh")
   assert.equal(orbitNativeRequestInfo({ model: "gpt-6.3-astra", reasoning: { effort: "max" } }).effort, "max")
-  const expected = process.env.CHATGPT_DOT_ORBIT_EXTENDED_EFFORT === "1" ? "ultra" : "max"
-  assert.equal(orbitNativeRequestInfo({ model: "gpt-6.3-astra", reasoning: { effort: "ultra" } }).effort, expected)
+  assert.equal(orbitNativeRequestInfo({ model: "gpt-6.3-astra", reasoning: { effort: "ultra" } }).effort, "ultra")
   assert.equal(orbitNativeRequestInfo({ model: "gpt-6.3-astra" }).effort, "medium")
+})
+
+test("Magpie logs a text effort downgrade once and preserves supported header efforts", async t => {
+  const hooks = await CodexAeonPlugin({}, { localProxy: false })
+  const token = makeFakeJwt()
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: token, access: token }))
+  const efforts = []
+  t.mock.method(OrbitClient.prototype, "chat", async function () {
+    efforts.push(this.effort)
+    return { text: "PONG" }
+  })
+  const logs = []
+  t.mock.method(console, "log", line => logs.push(line))
+  for (const model of ["codex-aeon/gpt-6.3-astra", "gpt-6.2-sol"]) {
+    const response = await loaded.fetch("https://codex-cloud-backend.chatgpt.com/v1/responses", {
+      method: "POST",
+      headers: { "x-codex-reasoning-effort": "persistent" },
+      body: JSON.stringify({ model, input: "ping" }),
+    })
+    assert.equal((await response.json()).output_text, "PONG")
+  }
+  assert.deepEqual(efforts, ["persistent", "max"])
+  assert.deepEqual(logs.filter(line => line.includes("档位降级")), [
+    "[orbit] 档位降级：请求 persistent，实际 max（模型 gpt-6.2-sol 不支持 persistent）",
+  ])
 })
 
 test("gateway ignores legacy flags and reports Orbit errors without changing transport", async t => {
