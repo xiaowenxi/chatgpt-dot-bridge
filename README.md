@@ -39,6 +39,8 @@ Windows 工具服务使用插件工作目录启动，支持 `cwd: D:\项目` 和
 
 读图和工具调用支持 `gpt-6.3-astra`、`gpt-6.2-sol`、`gpt-6.2-astra`、`gpt-6.1-terra`、`gpt-6.1-sol`、`gpt-6-sol`、`gpt-6-luna`、`gpt-6-astra`、`gpt-5.6-luna`。图片作为用户消息的 `input_image` 输入，图片内容可用 data URL 传入。[模型清单](lib/constants.mjs)
 
+**Codex Ultra 思考档位**仅适用于 Magpie 中 `gpt-6.3-astra` 的 Responses 请求。插件默认开启“识别 Codex 的 Ultra”（`codex_ultra_detect`）。当档位为 `max`，且开发者消息中最后一条 `<multi_agent_mode>` 指令开启了主动分派时，插件将主代理的请求按 `ultra` 发送，子代理仍用 `max`。如需所有 `max` 请求都用 `ultra`（含子代理），可开启 `astra_always_ultra`。这个开关默认关闭，开启后优先于自动识别。
+
 **Codex 完全访问模式**下，从 0.4.2 起，若客户端明确指定 `danger-full-access` 和 `approval_policy = never`，插件会在新建 Orbit 工具会话时同步 `never`，提示模型用现有权限执行允许的操作。更新插件或切换审批模式后，请新开对话以应用新设置。
 
 **续接工具调用**时，客户端可直接提交 `function_call_output` 或 `custom_tool_call_output`。沿用原模型、登录账号和 `call_id`，建议同时传入上一轮的 `previous_response_id`。工具服务重启、会话过期或账号变化时，找不到原会话会返回 HTTP 409 和 `orbit_session_missing`。先核对已执行的操作，再决定如何继续，避免重复执行。

@@ -1,5 +1,6 @@
 import { diagnose, logEffortDowngrade } from "./lib/diagnostics.mjs"
 import { codexMetadataTask, metadataRequest } from "./lib/codex-metadata.mjs"
+import { detectCodexUltra } from "./lib/codex-ultra.mjs"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import {
@@ -16,6 +17,7 @@ import {
   isConversationModel,
   normalizeEffort,
   normalizeServiceTier,
+  stripProviderPrefix,
   toMagpieServiceTiers,
 } from "./lib/constants.mjs"
 import {
@@ -42,6 +44,7 @@ import {
   parseAnthropicRequest,
   parseChatRequest,
   parseResponsesRequest,
+  resolveResponsesEffort,
 } from "./lib/translator.mjs"
 
 const FELL_BACK = Symbol.for("magpie.fellBack")
@@ -233,6 +236,21 @@ function getBoolOption(magpie, key, fallback) {
   return fallback
 }
 
+function applyCodexUltra(body, defaults, magpie) {
+  const model = stripProviderPrefix(body?.model).split("/").pop().trim().toLowerCase()
+  if (model !== "gpt-6.3-astra" || resolveResponsesEffort(body, defaults).effort !== "max") return body
+
+  let reason = "astra_always_ultra"
+  if (!getBoolOption(magpie, "astra_always_ultra", false)) {
+    if (!getBoolOption(magpie, "codex_ultra_detect", true)) return body
+    const detected = detectCodexUltra(body)
+    if (!detected.ultra) return body
+    reason = detected.reason
+  }
+  console.log(`[orbit] 识别为 Codex Ultra：请求 max，实际 ultra（依据 ${reason}）`)
+  return { ...body, reasoning: { ...body.reasoning, effort: "ultra" } }
+}
+
 function getOrbitEffort(magpie) {
   let value
   try {
@@ -399,6 +417,34 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
           description: "Uses effort='max' when the caller does not specify reasoning.effort.",
           descriptions: {
             zh: "调用方未显式传入思考等级时，默认按 effort='max'发起请求。",
+          },
+        },
+        {
+          key: "codex_ultra_detect",
+          placement: "top",
+          default: true,
+          label: "Detect Codex Ultra",
+          labels: {
+            zh: "识别 Codex 的 Ultra",
+            en: "Detect Codex Ultra",
+          },
+          description: "For GPT-6.3 Astra Responses requests, send max as Ultra when proactive delegation is active for the main agent. Subagents keep max.",
+          descriptions: {
+            zh: "GPT-6.3 Astra 收到带主动分派指令的 Responses 请求时，主代理的 max 按 Ultra 发送，子代理仍用 max。",
+          },
+        },
+        {
+          key: "astra_always_ultra",
+          placement: "top",
+          default: false,
+          label: "Always send Max as Ultra for GPT-6.3 Astra",
+          labels: {
+            zh: "GPT-6.3 Astra 的 max 一律按 Ultra 发送",
+            en: "Always send Max as Ultra for GPT-6.3 Astra",
+          },
+          description: "Send every GPT-6.3 Astra Responses request at max as Ultra, including subagents. This overrides Codex Ultra detection.",
+          descriptions: {
+            zh: "GPT-6.3 Astra 收到 max 档的 Responses 请求时，一律按 Ultra 发送（含子代理）。此设置优先于“识别 Codex 的 Ultra”。",
           },
         },
         {
@@ -628,6 +674,7 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
             if (metadata) body = metadataRequest(body, metadata)
             let parsed
             if (isResponses) {
+              body = applyCodexUltra(body, defaults, magpie)
               parsed = parseResponsesRequest(body, defaults)
             } else if (isMessages) {
               parsed = parseAnthropicRequest(body, defaults)
