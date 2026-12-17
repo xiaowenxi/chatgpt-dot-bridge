@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import http from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { WebSocketServer } from "ws";
 import { createCredentialResolver } from "../lib/auth.mjs";
 import {
@@ -14,7 +18,7 @@ import {
 import { executeOrbitNativeResponse } from "../lib/orbit-native-sidecar.mjs";
 import { classifyProtocolError } from "../lib/translator.mjs";
 
-async function startIsolatedPair(t, onOrbitMessage, { collectMs = 20, resolveCredential, managed = false } = {}) {
+async function startMockOrbit(t, onOrbitMessage) {
   const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
   await once(wss, "listening");
   const wsPort = wss.address().port;
@@ -58,6 +62,15 @@ async function startIsolatedPair(t, onOrbitMessage, { collectMs = 20, resolveCre
     });
   });
 
+  t.after(async () => {
+    for (const peer of wss.clients) peer.terminate();
+    await new Promise(resolve => wss.close(resolve));
+  });
+  return { wsPort, state };
+}
+
+async function startIsolatedPair(t, onOrbitMessage, { collectMs = 20, resolveCredential, managed = false } = {}) {
+  const { wsPort, state } = await startMockOrbit(t, onOrbitMessage);
   const store = createSessionStore();
   const server = createSidecarServer({
     sweepIntervalMs: 0,
@@ -73,15 +86,40 @@ async function startIsolatedPair(t, onOrbitMessage, { collectMs = 20, resolveCre
 
   t.after(async () => {
     for (const s of [...store.sessions]) s.close();
-    for (const peer of wss.clients) peer.terminate();
     await new Promise(resolve => server.close(resolve));
-    await new Promise(resolve => wss.close(resolve));
   });
 
   return { httpPort, wsPort, store, state };
 }
 
-function postJson(port, body, ticket = "test") {
+async function startProcessPair(t, onOrbitMessage) {
+  const { wsPort, state } = await startMockOrbit(t, onOrbitMessage);
+  const entry = new URL("../lib/orbit-native-server.mjs", import.meta.url).href;
+  const program = `
+    import { createSidecarServer } from ${JSON.stringify(entry)};
+    import { tmpdir } from "node:os";
+    const server = createSidecarServer({
+      managed: true, root: tmpdir(), collectMs: 0, wsUrl: process.argv[1],
+      resolveCredential: () => ({ accessToken: "test", accountId: "A" }),
+    });
+    server.listen(0, "127.0.0.1", () => process.send(server.address().port));
+  `;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", program, `ws://127.0.0.1:${wsPort}`], {
+    stdio: ["ignore", "ignore", "inherit", "ipc"],
+  });
+  const exited = once(child, "exit");
+  async function stop() {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+  }
+  t.after(stop);
+  const [httpPort] = await Promise.race([
+    once(child, "message"), exited.then(() => { throw new Error("fixture sidecar exited before listening"); }),
+  ]);
+  return { httpPort, state, stop };
+}
+
+function postJson(port, body, ticket = "test", headers = {}) {
   return new Promise((resolve, reject) => {
     const data = JSON.stringify(body);
     const req = http.request({
@@ -93,6 +131,7 @@ function postJson(port, body, ticket = "test") {
         "Content-Type": "application/json",
         "Content-Length": Buffer.byteLength(data),
         "x-orbit-ticket": ticket,
+        ...headers,
       },
     }, res => {
       const chunks = [];
@@ -283,13 +322,14 @@ test("managed restart verifies the batch, recovers once, and refuses a repeated 
     send({ method: "item/completed", params: { turnId: "turn_1", item: { type: "agentMessage", text: "recovered" } } });
     send({ method: "turn/completed", params: { turn: { id: "turn_1" } } });
   }, options);
-  const orphan = await postJson(httpPort, { ...start, input: history });
+  const orphan = await postJson(httpPort, { ...start, input: results });
   assert.equal(orphan.status, 400);
   assert.equal(orphan.json.error.code, "orbit_session_missing");
   const user = { role: "user", content: "继续" };
   const next = { ...start, input: [...history, user] };
   for (const ticket of ["account", "user", "token"]) {
     assert.equal((await postJson(httpPort, next, ticket)).status, 400);
+    assert.equal((await postJson(httpPort, { ...start, input: history }, ticket)).status, 400);
   }
   for (const change of [
     { model: "gpt-6.2-astra" }, { prompt_cache_key: "background" },
@@ -304,6 +344,42 @@ test("managed restart verifies the batch, recovers once, and refuses a repeated 
     assert.equal((await postJson(httpPort, { ...next, ...change })).status, 400);
   }
   assert.equal(state.peers.length, 0);
+  const auto = await startIsolatedPair(t, ({ kind, msg, turnId, send }) => {
+    if (kind === "turn") {
+      send({ id: msg.id, result: { turn: { id: turnId } } });
+      send({ id: 804, method: "item/tool/call", params: {
+        ...command, turnId, callId: "retry", arguments: { cmd: "count-once", timeout_ms: 500 },
+      } });
+    } else {
+      send({ method: "item/completed", params: { turnId: "turn_1", item: { type: "agentMessage", text: "already counted" } } });
+      send({ method: "turn/completed", params: { turn: { id: "turn_1" } } });
+    }
+  }, options);
+  for (const change of [
+    { input: history.slice(0, -1) }, { input: [...history, results[0]] },
+    { input: [...start.input, ...calls, { ...results[0], call_id: "foreign" }, ...results] },
+    { input: [...start.input, calls[0], { ...calls[1], arguments: "{}" }, ...results] },
+    { input: [...start.input, ...calls, user, ...results] },
+    { prompt_cache_key: "another-thread" }, { model: "gpt-6.2-astra" },
+    { previous_response_id: "resp_orbit_tool_wrong" },
+    { client_metadata: { thread_id: "main", "x-codex-turn-metadata": JSON.stringify({
+      thread_id: "main", forked_from_thread_id: "parent", thread_source: "thread_description", turn_trigger: "thread_description",
+    }) } },
+  ]) {
+    assert.equal((await postJson(auto.httpPort, { ...start, input: history, ...change })).status, 400);
+  }
+  assert.equal((await postJson(auto.httpPort, { ...start, input: history }, "test", { "x-orbit-root": "/" })).status, 400);
+  assert.equal(auto.state.peers.length, 0);
+  const returned = { ...start, input: history, previous_response_id: issued.json.id };
+  const [json, sse] = await Promise.all([
+    postJson(auto.httpPort, returned), postJson(auto.httpPort, { ...returned, stream: true }),
+  ]);
+  assert.equal(json.json.output_text, "already counted");
+  assert.equal(parseSseCallsAndText(sse.raw).completed.output_text, "already counted");
+  assert.equal((await postJson(auto.httpPort, returned)).json.output_text, "already counted");
+  assert.equal((await postJson(auto.httpPort, returned, "test", { "x-orbit-root": "/" })).status, 400);
+  assert.equal(auto.state.turnAddCount, 1);
+  assert.deepEqual(auto.state.toolReplies.map(reply => [reply.id, reply.result.success]), [[804, false]]);
   for (let i = 0; i < 2; i++) {
     const answer = await postJson(httpPort, next);
     assert.equal(answer.status, 200);
@@ -333,6 +409,110 @@ test("managed restart verifies the batch, recovers once, and refuses a repeated 
   assert.equal(description.status, 200);
   const summary = imagePair.state.rpcs.findLast(rpc => rpc.method === "turn/addUserMessage");
   assert.doesNotMatch(JSON.stringify(summary.params.input), /counter=1|still running/);
+});
+
+test("a replacement host accepts the desktop exec receipt and continues with the next tool", async t => {
+  const work = mkdtempSync(join(tmpdir(), "dot-receipt-"));
+  const counter = join(work, "counter");
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const start = {
+    model: "gpt-6.2-astra", prompt_cache_key: "main",
+    tools: [...BASE_TOOLS, { type: "function", name: "exec", parameters: {
+      type: "object", properties: { input: { type: "string" } }, required: ["input"],
+    } }],
+    input: [{ role: "user", content: "prepare, count, then verify" }],
+  };
+  const source = 'text("count once")';
+  function issue(send, turnId, id, tool, args) {
+    send({ id, method: "item/tool/call", params: { turnId, tool, callId: "call-" + id, arguments: args } });
+  }
+  const original = await startProcessPair(t, ({ kind, msg, turnId, send }) => {
+    if (kind === "turn") {
+      send({ id: msg.id, result: { turn: { id: turnId } } });
+      issue(send, turnId, 1, "local__exec_command", { cmd: "prepare" });
+    } else {
+      issue(send, "turn_1", 2, "local__exec", { input: source });
+    }
+  });
+  const first = await postJson(original.httpPort, start);
+  const prepare = first.json.output.find(isFunctionCall);
+  const history = [...start.input, prepare, { type: "function_call_output", call_id: prepare.call_id, output: "prepared-753" }];
+  const second = await postJson(original.httpPort, { ...start, input: history });
+  const exec = second.json.output.find(isFunctionCall);
+  const desktopCall = { type: "custom_tool_call", call_id: exec.call_id, name: "exec", input: JSON.parse(exec.arguments).input };
+  assert.equal(desktopCall.input, source);
+  appendFileSync(counter, "executed\n");
+  const output = { type: "custom_tool_call_output", call_id: exec.call_id, output: [{ type: "input_text", text: "counter=1" }] };
+  await original.stop();
+
+  const replacement = await startProcessPair(t, ({ kind, msg, turnId, send }) => {
+    if (kind === "turn") {
+      send({ id: msg.id, result: { turn: { id: turnId } } });
+      issue(send, turnId, 3, "local__exec_command", { cmd: "prepare", yield_time_ms: 50 });
+    } else if (msg.id === 3) {
+      issue(send, "turn_1", 4, "local__exec", { input: source });
+    } else if (msg.id === 4) {
+      issue(send, "turn_1", 5, "local__exec_command", { cmd: "verify" });
+    } else {
+      send({ method: "item/completed", params: { turnId: "turn_1", item: { type: "agentMessage", text: "verified" } } });
+      send({ method: "turn/completed", params: { turn: { id: "turn_1" } } });
+    }
+  });
+  const resume = call => postJson(replacement.httpPort, { ...start, input: [...history, call, output] });
+  assert.equal((await resume({ ...desktopCall, input: source + " changed" })).status, 400);
+  assert.equal((await resume({ ...desktopCall, name: "other" })).status, 400);
+  assert.equal(replacement.state.peers.length, 0);
+  const resumed = await resume(desktopCall);
+  assert.equal(resumed.status, 200);
+  const prompt = replacement.state.rpcs.find(msg => msg.method === "turn/addUserMessage").params.input[0].text;
+  assert.match(prompt, /prepared-753/);
+  assert.match(prompt, /counter=1/);
+  const next = resumed.json.output.filter(isFunctionCall);
+  for (const call of next) {
+    if (call.name === "exec") appendFileSync(counter, "executed\n");
+  }
+  assert.equal(readFileSync(counter, "utf8"), "executed\n");
+  assert.deepEqual(next.map(item => JSON.parse(item.arguments).cmd), ["verify"]);
+  const final = await postJson(replacement.httpPort, { ...start, input: [
+    ...history, desktopCall, output, next[0], { type: "function_call_output", call_id: next[0].call_id, output: "OK" },
+  ] });
+  assert.equal(final.json.output_text, "verified");
+  assert.equal(replacement.state.turnAddCount, 1);
+  assert.deepEqual(replacement.state.toolReplies.map(reply => [reply.id, reply.result.success]), [[3, false], [4, false], [5, true]]);
+});
+
+function isFunctionCall(item) {
+  return item.type === "function_call";
+}
+
+test("the same host recovers a tool return after its upstream socket closes", async t => {
+  const options = { managed: true, resolveCredential: () => ({ accessToken: "test" }) };
+  const { httpPort, state, store } = await startIsolatedPair(t, ({ msg, turnId, send, state }) => {
+    send({ id: msg.id, result: { turn: { id: turnId } } });
+    if (state.turnAddCount === 1) {
+      send({ id: 101, method: "item/tool/call", params: {
+        turnId, tool: "local__exec_command", callId: "first", arguments: { cmd: "count" },
+      } });
+    } else {
+      send({ method: "item/completed", params: { turnId, item: { type: "agentMessage", text: "received" } } });
+      send({ method: "turn/completed", params: { turn: { id: turnId } } });
+    }
+  }, options);
+  const input = [{ role: "user", content: "count" }];
+  const body = { model: "gpt-6.2-astra", tools: BASE_TOOLS, prompt_cache_key: "main", input };
+  const first = await postJson(httpPort, body);
+  const call = first.json.output.find(isFunctionCall);
+  const [original] = store.sessions;
+  const closed = once(original.ws, "close");
+  state.peers[0].terminate();
+  await closed;
+  const result = await postJson(httpPort, { ...body, input: [
+    ...input, call, { type: "function_call_output", call_id: call.call_id, output: "exit 1" },
+  ] });
+  assert.equal(result.json.output_text, "received");
+  const turn = state.rpcs.filter(msg => msg.method === "turn/addUserMessage").at(-1);
+  assert.match(turn.params.input[0].text, /exit 1/);
+  assert.equal(state.toolReplies.length, 0);
 });
 
 test("Requirement 4: status notification parsing preserves ordinary developer instructions and blocks old-user fallback", () => {

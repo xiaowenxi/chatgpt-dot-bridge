@@ -43,7 +43,7 @@ Windows 工具服务使用插件工作目录启动，支持 `cwd: D:\项目` 和
 
 **Codex 完全访问模式**下，从 0.4.2 起，若客户端明确指定 `danger-full-access` 和 `approval_policy = never`，插件会在新建 Orbit 工具会话时同步 `never`，提示模型用现有权限执行允许的操作。更新插件或切换审批模式后，请新开对话以应用新设置。
 
-**续接工具调用**时，客户端可直接提交 `function_call_output` 或 `custom_tool_call_output`。沿用原模型、登录账号和 `call_id`，建议同时传入上一轮的 `previous_response_id`。工具服务重启、会话过期或账号变化时，找不到原会话会返回 HTTP 409 和 `orbit_session_missing`。先核对已执行的操作，再决定如何继续，避免重复执行。
+**续接工具调用**时，客户端可直接提交 `function_call_output` 或 `custom_tool_call_output`。沿用原账号、模型、对话、工作目录和调用编号。Magpie 更换工具进程或原连接已关闭时，客户端可随结果带回本批完整的调用记录。Dot 核对调用签名和每项回执后，会在新连接上继续当前任务，拦截恢复轮中已核实的相同工具操作。日志中的 `recover_tools` 表示进入了这个恢复流程。原会话已丢失且无法核对回执时，Magpie 托管模式返回 HTTP 400，独立工具服务返回 HTTP 409。此时先核对本机执行结果，再继续对话。
 
 从 0.4.1 起，插件按对话编号区分主对话和后台生成描述的任务。转发 Codex 请求时请保留 `client_metadata.thread_id` 或 `thread-id` 请求头。缺少这两项时，插件依次使用 `client_metadata.session_id`、`session-id` 请求头和 `prompt_cache_key`。同一对话请沿用同一编号。旧客户端全程省略编号时仍可按原方式续接。
 
